@@ -1,0 +1,37 @@
+﻿{
+    "started_at":  "2026-12-08T11:06:19.2073208+07:00",
+    "finished_at":  "2026-12-08T11:07:05.1633695+07:00",
+    "failed":  [
+
+               ],
+    "products":  {
+                     "power_655":  {
+                                       "ok":  true,
+                                       "seconds":  2.8
+                                   },
+                     "power_645":  {
+                                       "ok":  true,
+                                       "seconds":  1.9
+                                   },
+                     "power_535":  {
+                                       "ok":  true,
+                                       "seconds":  4
+                                   },
+                     "keno":  {
+                                  "ok":  true,
+                                  "seconds":  16.9
+                              },
+                     "3d":  {
+                                "ok":  true,
+                                "seconds":  3.8
+                            },
+                     "3d_pro":  {
+                                    "ok":  true,
+                                    "seconds":  5.3
+                                },
+                     "bingo18":  {
+                                     "ok":  true,
+                                     "seconds":  10.9
+                                 }
+                 }
+}
