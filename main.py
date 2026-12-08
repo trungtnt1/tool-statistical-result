@@ -1,9 +1,14 @@
-def print_hi(name):
-    print(f"Hi, {name}")
+"""Vercel / ASGI entrypoint: exposes the report API + web as the top-level `app`.
 
+Run locally with `python -m uv run vietlott-api` (or `uvicorn main:app`).
+"""
 
-# Press the green button in the gutter to run the script.
-if __name__ == "__main__":
-    print_hi("PyCharm")
+import sys
+from pathlib import Path
 
-# See PyCharm help at https://www.jetbrains.com/help/pycharm/
+# the package lives in src/ and may not be installed (e.g. on Vercel)
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from vietlott.api.app import app  # noqa: E402
+
+__all__ = ["app"]

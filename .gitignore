@@ -322,3 +322,6 @@ pyrightconfig.json
 bin/vietlott-crawler
 bin/vietlott-crawler-arm64
 .antigravitycli/
+
+# built report web, served by the API (needed for Vercel)
+!web/dist/

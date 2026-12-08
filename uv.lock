@@ -1686,6 +1686,7 @@ dependencies = [
     { name = "bs4" },
     { name = "cattrs" },
     { name = "click" },
+    { name = "fastapi" },
     { name = "loguru" },
     { name = "lxml" },
     { name = "pendulum" },
@@ -1693,13 +1694,10 @@ dependencies = [
     { name = "pyarrow" },
     { name = "requests" },
     { name = "tabulate" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
-api = [
-    { name = "fastapi" },
-    { name = "uvicorn" },
-]
 dev = [
     { name = "build" },
     { name = "pre-commit" },
@@ -1723,7 +1721,7 @@ requires-dist = [
     { name = "build", marker = "extra == 'dev'" },
     { name = "cattrs" },
     { name = "click" },
-    { name = "fastapi", marker = "extra == 'api'" },
+    { name = "fastapi" },
     { name = "loguru" },
     { name = "lxml" },
     { name = "matplotlib", marker = "extra == 'ml'" },
@@ -1740,10 +1738,10 @@ requires-dist = [
     { name = "setuptools", marker = "extra == 'dev'" },
     { name = "tabulate" },
     { name = "twine", marker = "extra == 'dev'" },
-    { name = "uvicorn", marker = "extra == 'api'" },
+    { name = "uvicorn" },
     { name = "wheel", marker = "extra == 'dev'" },
 ]
-provides-extras = ["dev", "api", "ml"]
+provides-extras = ["dev", "ml"]
 
 [[package]]
 name = "virtualenv"
