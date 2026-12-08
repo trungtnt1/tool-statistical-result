@@ -1,14 +1,15 @@
 <script setup>
 import { computed, ref, watch } from "vue";
 import { api, fmtInt } from "../api";
-import { clearHistory, compareTicket, downloadCsv, fmtTicket, history, removeEntry, stamp } from "../history";
+import { clearHistory, compareTicket, downloadCsv, fmtTicket, history, removeEntries, removeEntry, stamp } from "../history";
 
-const props = defineProps({ product: String, products: Array });
+const props = defineProps({ product: String, products: Array, version: Number });
 
 const scope = ref("current"); // current | all
 const draws = ref({}); // { product: { after_id_num: draw | null } }
 const error = ref("");
 const loading = ref(false);
+const exportNote = ref("");
 
 const entries = computed(() =>
   scope.value === "all" ? history.value : history.value.filter((e) => e.product === props.product),
@@ -33,7 +34,7 @@ async function loadDraws() {
     loading.value = false;
   }
 }
-watch([entries, () => history.value.length], loadDraws, { immediate: true });
+watch([entries, () => history.value.length, () => props.version], loadDraws, { immediate: true });
 
 const drawFor = (e) => draws.value[e.product]?.[String(e.after_id_num)] ?? null;
 const is3d = (p) => p === "3d" || p === "3d_pro";
@@ -100,6 +101,10 @@ function exportHistory() {
     ["Thời gian gợi ý", "Sản phẩm", "Cách chọn", "Sau kỳ", "Vé", "Dãy số", "Số đặc biệt", "Kỳ kết quả", "Ngày quay", "Kết quả", "Số trùng", "Số lượng trùng", "Ghi chú"],
     out,
   );
+  // the CSV is now the record: reset the exported part of the browser storage
+  const count = rows.value.length;
+  removeEntries(rows.value.map((r) => r.e.id));
+  exportNote.value = `Đã xuất ${count} lần gợi ý ra CSV và xoá khỏi trình duyệt.`;
 }
 
 function clearAll() {
@@ -117,14 +122,16 @@ function clearAll() {
         <button :class="{ on: scope === 'current' }" @click="scope = 'current'">Sản phẩm này</button>
         <button :class="{ on: scope === 'all' }" @click="scope = 'all'">Tất cả</button>
       </span>
-      <button class="tool" :disabled="!rows.length" @click="exportHistory">⬇ Xuất CSV</button>
+      <button class="tool" :disabled="!rows.length" @click="exportHistory" title="Tải file CSV rồi xoá các lần gợi ý đã xuất khỏi trình duyệt">⬇ Xuất CSV &amp; làm mới</button>
       <button class="tool" :disabled="!rows.length" @click="loadDraws">↻ Cập nhật</button>
       <button class="tool danger" :disabled="!rows.length" @click="clearAll">Xoá</button>
     </h2>
     <p class="small muted">
       Mỗi lần quay gợi ý được lưu trên trình duyệt này và so sánh với kỳ quay ngay sau thời điểm gợi ý.
-      Lịch sử không đồng bộ giữa các máy/trình duyệt; dùng "Xuất CSV" để lưu lại.
+      Lịch sử không đồng bộ giữa các máy/trình duyệt. "Xuất CSV &amp; làm mới" tải file CSV rồi xoá các lần gợi ý
+      đã xuất (theo phạm vi đang xem) khỏi trình duyệt.
     </p>
+    <p v-if="exportNote" class="small export-note">{{ exportNote }}</p>
     <p v-if="error" class="error">{{ error }}</p>
 
     <div v-if="summary.n" class="kpis">
@@ -187,5 +194,6 @@ function clearAll() {
 .mini-ball.hit { background: #16a34a; color: #fff; }
 .mini-ball.miss { background: #f1f2f5; color: #687082; }
 .hit-text { color: #15803d; font-weight: 600; margin-left: 6px; }
+.export-note { color: #15803d; }
 .x { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 14px; }
 </style>

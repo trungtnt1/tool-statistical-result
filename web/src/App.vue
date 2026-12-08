@@ -10,6 +10,7 @@ import HistoryPanel from "./components/HistoryPanel.vue";
 
 const status = ref(null);
 const error = ref("");
+const dataVersion = ref(0);
 const selected = ref(new URLSearchParams(location.search).get("p") || "power_655");
 
 async function loadStatus() {
@@ -27,6 +28,11 @@ function select(key) {
 }
 const product = computed(() => status.value?.products.find((p) => p.key === selected.value));
 onMounted(loadStatus);
+
+async function onRefreshed() {
+  await loadStatus();
+  dataVersion.value += 1;
+}
 </script>
 
 <template>
@@ -45,12 +51,19 @@ onMounted(loadStatus);
     <p v-if="error" class="card error">{{ error }}</p>
     <template v-if="status && product">
       <StatusPanel :status="status" :selected="selected" @select="select" />
-      <ResultsPanel :product="selected" />
-      <FrequencyPanel :product="selected" />
-      <GapsPanel :product="selected" />
+      <ResultsPanel
+        :product="selected"
+        :can-refresh="status.can_refresh"
+        :refresh-note="status.refresh_note"
+        :updated-at="product.file_updated_at"
+        :version="dataVersion"
+        @refreshed="onRefreshed"
+      />
+      <FrequencyPanel :key="`f-${dataVersion}`" :product="selected" />
+      <GapsPanel :key="`g-${dataVersion}`" :product="selected" />
       <template v-if="selected !== 'bingo18'">
         <SuggestPanel :product="selected" :meta="product" />
-        <HistoryPanel :product="selected" :products="status.products" />
+        <HistoryPanel :product="selected" :products="status.products" :version="dataVersion" />
       </template>
     </template>
   </main>

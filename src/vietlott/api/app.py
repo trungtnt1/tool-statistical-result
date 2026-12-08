@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
-from vietlott.api import data, suggest
+from vietlott.api import data, refresh, suggest
 from vietlott.config.products import data_dir
 
 repo_root = data_dir.parent
@@ -15,7 +15,7 @@ web_dist = repo_root / "web" / "dist"
 crawl_status_file = data_dir / "crawl_status.json"
 
 app = FastAPI(title="Vietlott Data API", version="1.0.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["*"])
 
 
 def _meta(product: str) -> data.ProductMeta:
@@ -122,7 +122,30 @@ def get_status() -> dict:
             last_crawl = json.loads(crawl_status_file.read_text(encoding="utf-8-sig"))
         except ValueError:
             logger.warning(f"cannot parse {crawl_status_file}")
-    return {"today": data.today().to_date_string(), "last_crawl": last_crawl, "products": list_products()}
+    can, reason = refresh.can_refresh()
+    return {
+        "today": data.today().to_date_string(),
+        "now": data.now_time(),
+        "can_refresh": can,
+        "refresh_note": reason,
+        "last_crawl": last_crawl,
+        "products": list_products(),
+    }
+
+
+@app.post("/api/products/{product}/refresh")
+def post_refresh(product: str) -> dict:
+    """Fetch the latest results of a product from vietlott.vn right now."""
+    meta = _meta(product)
+    try:
+        return refresh.refresh(meta)
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except Exception as e:  # network errors, Vietlott blocking, parse errors
+        logger.exception(f"refresh {product} failed")
+        raise HTTPException(status_code=502, detail=f"Không lấy được kết quả từ Vietlott: {e}") from e
 
 
 if web_dist.exists():

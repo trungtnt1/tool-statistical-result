@@ -37,6 +37,21 @@ PRODUCTS: dict[str, ProductMeta] = {
 }
 
 
+fetched_times_file = data_dir / "fetched_times.json"
+
+
+def fetched_times(product: str) -> dict[str, str]:
+    """When each draw was first fetched by the on-demand refresh, keyed by draw id."""
+    import json
+
+    if not fetched_times_file.exists():
+        return {}
+    try:
+        return json.loads(fetched_times_file.read_text(encoding="utf-8")).get(product, {})
+    except ValueError:
+        return {}
+
+
 def get_meta(product: str) -> ProductMeta:
     """Return the metadata of a product or raise ValueError when unknown."""
     if product not in PRODUCTS:
@@ -89,6 +104,11 @@ def today() -> pendulum.Date:
     return pendulum.now(tz=TZ).date()
 
 
+def now_time() -> str:
+    """Current time in Vietnam, ISO 8601 with seconds."""
+    return pendulum.now(tz=TZ).to_iso8601_string()
+
+
 def results(meta: ProductMeta, limit: int, offset: int, date_from: str | None, date_to: str | None) -> dict:
     """Return a page of draws, newest first, optionally filtered by date range."""
     df = load(meta)
@@ -98,7 +118,9 @@ def results(meta: ProductMeta, limit: int, offset: int, date_from: str | None, d
         df = df.filter(pl.col("date") <= pl.lit(date_to).str.to_date())
     total = df.height
     page = df.slice(offset, limit).drop("numbers", "id_num").with_columns(pl.col("date").cast(pl.String))
-    return {"total": total, "limit": limit, "offset": offset, "items": page.to_dicts()}
+    times = fetched_times(meta.key)
+    items = [{**row, "fetched_at": times.get(row["id"])} for row in page.to_dicts()]
+    return {"total": total, "limit": limit, "offset": offset, "items": items}
 
 
 def next_draws(meta: ProductMeta, after_ids: list[int]) -> dict[int, dict | None]:

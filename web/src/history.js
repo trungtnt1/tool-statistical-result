@@ -40,6 +40,11 @@ export function removeEntry(id) {
   history.value = history.value.filter((e) => e.id !== id);
 }
 
+export function removeEntries(ids) {
+  const drop = new Set(ids);
+  history.value = history.value.filter((e) => !drop.has(e.id));
+}
+
 export function clearHistory(product) {
   history.value = product ? history.value.filter((e) => e.product !== product) : [];
 }
