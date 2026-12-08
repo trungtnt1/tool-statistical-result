@@ -126,7 +126,7 @@ async function refresh() {
           <tr>
             <th style="width: 110px">Ngày</th>
             <th style="width: 110px">Kỳ</th>
-            <th style="width: 90px" title="Giờ web lấy được kết quả về (Vietlott không công bố giờ quay từng kỳ)">Lấy về lúc</th>
+            <th style="width: 100px" title="Giờ quay theo lịch của Vietlott (giờ Việt Nam). Dòng nhỏ: giờ web lấy được kết quả về.">Giờ quay</th>
             <th>Kết quả</th>
           </tr>
         </thead>
@@ -134,7 +134,10 @@ async function refresh() {
           <tr v-for="r in data.items" :key="r.id" :class="{ fresh: newIds.has(r.id) }">
             <td>{{ r.date }}</td>
             <td>{{ r.id }} <span v-if="newIds.has(r.id)" class="tag ok">mới</span></td>
-            <td class="muted">{{ r.fetched_at ? fmtTime(r.fetched_at) : "—" }}</td>
+            <td>
+              <b class="time">{{ r.draw_time ?? "—" }}</b>
+              <div v-if="r.fetched_at" class="small muted" title="Giờ web lấy được kết quả về">lấy {{ fmtTime(r.fetched_at) }}</div>
+            </td>
             <td><DrawResult :product="product" :row="r" /></td>
           </tr>
           <tr v-if="!data.items.length"><td colspan="4" class="muted">Không có kỳ nào trong khoảng này.</td></tr>
@@ -153,6 +156,7 @@ async function refresh() {
 </template>
 
 <style scoped>
+.time { font-variant-numeric: tabular-nums; }
 .clock { font-size: 13px; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }
 .refresh-btn {
   font: inherit; font-size: 14px; font-weight: 600;

@@ -93,10 +93,73 @@ def load(meta: ProductMeta) -> pl.DataFrame:
         pl.col("date").str.to_date(),
         pl.col("id").cast(pl.String).str.replace("#", "").cast(pl.Int64).alias("id_num"),
     ).sort(["date", "id_num"], descending=True)
+    df = _with_draw_time(meta, df)
 
     with _lock:
         _cache[meta.key] = (mtime, df)
     return df
+
+
+# Vietlott does not publish the time of each draw; it follows a fixed daily schedule (Vietnam time).
+FIXED_DRAW_TIME = {"power_655": "18:00:00", "power_645": "18:00:00", "3d": "18:00:00", "3d_pro": "18:00:00"}
+TWICE_DAILY = {"power_535": ["13:00:00", "21:00:00"]}
+# (first draw in minutes after midnight, minutes between draws, draws per day)
+INTRADAY = {"keno": (6 * 60 + 8, 8, 119), "bingo18": (6 * 60 + 6, 6, 159)}
+
+
+def _with_draw_time(meta: ProductMeta, df: pl.DataFrame) -> pl.DataFrame:
+    """Add `draw_time` (HH:MM:SS) from Vietlott's schedule; null when it cannot be derived reliably."""
+    key = meta.key
+    if key in FIXED_DRAW_TIME:
+        return df.with_columns(pl.lit(FIXED_DRAW_TIME[key]).alias("draw_time"))
+    if key in TWICE_DAILY:
+        slots = TWICE_DAILY[key]
+        rank = pl.col("id_num").rank("ordinal").over("date").cast(pl.Int64) - 1
+        return df.with_columns(
+            pl.when(rank < len(slots))
+            .then(rank.replace_strict(list(range(len(slots))), slots, default=None))
+            .otherwise(None)
+            .alias("draw_time")
+        )
+    if key not in INTRADAY:
+        return df.with_columns(pl.lit(None, dtype=pl.String).alias("draw_time"))
+
+    start, step, per_day = INTRADAY[key]
+    days = (
+        df.group_by("date")
+        .agg(pl.col("id_num").min().alias("day_min"), pl.col("id_num").max().alias("day_max"))
+        .sort("date")
+        # the first draw of a day follows the last draw of the previous day (robust to a missing first draw)
+        .with_columns(pl.col("day_max").shift(1).alias("prev_max"))
+        .with_columns(
+            pl.when(pl.col("prev_max").is_not_null() & (pl.col("day_min") - pl.col("prev_max") <= per_day))
+            .then(pl.col("prev_max") + 1)
+            .otherwise(pl.col("day_min"))
+            .alias("day_first")
+        )
+        # a finished day must have exactly per_day draws, otherwise the schedule was different that day
+        .with_columns(
+            ((pl.col("day_max") - pl.col("day_first") + 1 == per_day) | (pl.col("date") >= pl.lit(today()))).alias(
+                "schedule_ok"
+            )
+        )
+        .select("date", "day_first", "schedule_ok")
+    )
+    idx = pl.col("id_num") - pl.col("day_first")
+    minutes = start + idx * step
+    return (
+        df.join(days, on="date", how="left")
+        .with_columns(
+            pl.when(pl.col("schedule_ok") & (idx >= 0) & (idx < per_day))
+            .then(
+                (minutes // 60).cast(pl.String).str.zfill(2) + ":" + (minutes % 60).cast(pl.String).str.zfill(2) + ":00"
+            )
+            .otherwise(None)
+            .alias("draw_time")
+        )
+        .drop("day_first", "schedule_ok")
+        .sort(["date", "id_num"], descending=True)
+    )
 
 
 def today() -> pendulum.Date:
