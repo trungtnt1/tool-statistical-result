@@ -1,37 +1,112 @@
 <script setup>
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { api, fmtInt } from "../api";
+import { downloadCsv, fmtTicket, saveSuggestion, stamp } from "../history";
 
-const props = defineProps({ product: String });
+const props = defineProps({ product: String, meta: Object });
 
 const methods = [
-  { key: "balanced", label: "Cân bằng", hint: "Trộn số nóng, số lâu chưa về và ngẫu nhiên; cân đối chẵn/lẻ, nhỏ/lớn." },
-  { key: "hot", label: "Số nóng", hint: "Ưu tiên số về nhiều trong các kỳ gần đây." },
-  { key: "cold", label: "Số lâu chưa về", hint: "Ưu tiên số đã lâu chưa xuất hiện." },
-  { key: "random", label: "Ngẫu nhiên", hint: "Chọn hoàn toàn ngẫu nhiên, mỗi số như nhau." },
+  { key: "random", label: "Ngẫu nhiên", hint: "Chọn hoàn toàn ngẫu nhiên, mỗi số có cơ hội như nhau." },
+  { key: "hot", label: "Tỷ lệ ra cao", hint: "Ưu tiên các số về nhiều nhất trong khoảng kỳ đã chọn." },
+  { key: "cold", label: "Lâu chưa về", hint: "Ưu tiên các số đã lâu chưa xuất hiện." },
+  { key: "balanced", label: "Cân bằng", hint: "Trộn tỷ lệ ra cao, lâu chưa về và ngẫu nhiên; cân đối chẵn/lẻ, nhỏ/lớn." },
 ];
-const method = ref("balanced");
+const method = ref("random");
 const tickets = ref(5);
 const size = ref(10);
+const windowDraws = ref(null);
+const include = ref("");
+const exclude = ref("");
+const showAdvanced = ref(false);
+
 const isKeno = computed(() => props.product === "keno");
 const is3d = computed(() => props.product === "3d" || props.product === "3d_pro");
+const windowOptions = computed(() =>
+  isKeno.value
+    ? [{ v: 100, l: "100 kỳ" }, { v: 1000, l: "1.000 kỳ" }, { v: 5000, l: "5.000 kỳ" }, { v: 20000, l: "Tất cả" }]
+    : [{ v: 30, l: "30 kỳ" }, { v: 100, l: "100 kỳ" }, { v: 300, l: "300 kỳ" }, { v: 20000, l: "Tất cả" }],
+);
+const usesWindow = computed(() => method.value !== "random");
+const ticketSize = computed(() => (isKeno.value ? size.value : is3d.value ? 1 : props.product === "power_535" ? 5 : 6));
 
 const result = ref(null);
 const error = ref("");
 const loading = ref(false);
 const backtests = ref([]);
 const btLoading = ref(false);
+const savedNote = ref("");
 
-const params = () => ({ size: isKeno.value ? size.value : null });
 const pad = (n) => (is3d.value ? String(n).padStart(3, "0") : n);
+const commonParams = () => ({
+  size: isKeno.value ? size.value : null,
+  window: usesWindow.value ? windowDraws.value : null,
+});
+
+// ---- spinning animation ----
+const display = ref([]); // [{ balls: [{ v, rolling, hot, cold }], special: { v, rolling } | null }]
+let timer = null;
+const rnd = () => props.meta.min_value + Math.floor(Math.random() * (props.meta.max_value - props.meta.min_value + 1));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const hasSpecial = computed(() => props.product === "power_535");
+
+function startSpin() {
+  display.value = Array.from({ length: tickets.value }, () => ({
+    balls: Array.from({ length: ticketSize.value }, () => ({ v: rnd(), rolling: true })),
+    special: hasSpecial.value ? { v: 1, rolling: true } : null,
+  }));
+  clearInterval(timer);
+  timer = setInterval(() => {
+    for (const t of display.value) {
+      for (const b of t.balls) if (b.rolling) b.v = rnd();
+      if (t.special?.rolling) t.special.v = 1 + Math.floor(Math.random() * 12);
+    }
+  }, 55);
+}
+
+async function revealSpin(res) {
+  const cols = ticketSize.value + (hasSpecial.value ? 1 : 0);
+  const step = Math.max(90, Math.min(260, 1500 / cols));
+  for (let j = 0; j < cols; j++) {
+    await sleep(step);
+    res.tickets.forEach((t, i) => {
+      const slot = display.value[i];
+      if (!slot) return;
+      if (j < t.numbers.length) {
+        Object.assign(slot.balls[j], { v: t.numbers[j].n, rolling: false, hot: t.numbers[j].hot, cold: t.numbers[j].cold });
+      } else if (slot.special) {
+        Object.assign(slot.special, { v: t.special, rolling: false });
+      }
+    });
+  }
+  clearInterval(timer);
+}
+onBeforeUnmount(() => clearInterval(timer));
 
 async function generate() {
+  if (loading.value) return;
   loading.value = true;
   error.value = "";
+  savedNote.value = "";
+  startSpin();
   try {
-    result.value = await api.suggest(props.product, { method: method.value, tickets: tickets.value, ...params() });
+    const [res] = await Promise.all([
+      api.suggest(props.product, {
+        method: method.value,
+        tickets: tickets.value,
+        include: include.value,
+        exclude: exclude.value,
+        ...commonParams(),
+      }),
+      sleep(700),
+    ]);
+    await revealSpin(res);
+    result.value = res;
+    saveSuggestion(res, props.meta.label);
+    savedNote.value = `Đã lưu vào lịch sử, sẽ so sánh với kỳ sau ${res.after_id}.`;
   } catch (e) {
-    error.value = String(e);
+    clearInterval(timer);
+    display.value = [];
+    error.value = String(e).replace(/^Error: \d+ /, "");
   } finally {
     loading.value = false;
   }
@@ -41,7 +116,9 @@ async function runBacktest() {
   btLoading.value = true;
   try {
     const draws = isKeno.value ? 300 : 200;
-    backtests.value = await Promise.all(methods.map((m) => api.backtest(props.product, { method: m.key, draws, ...params() })));
+    backtests.value = await Promise.all(
+      methods.map((m) => api.backtest(props.product, { method: m.key, draws, ...commonParams() })),
+    );
   } catch (e) {
     error.value = String(e);
   } finally {
@@ -49,25 +126,44 @@ async function runBacktest() {
   }
 }
 
+function exportCurrent() {
+  if (!result.value) return;
+  const r = result.value;
+  downloadCsv(
+    `goi-y_${r.product}_${stamp()}.csv`,
+    ["Sản phẩm", "Cách chọn", "Khoảng thống kê (kỳ)", "Áp dụng cho kỳ sau", "Vé", "Dãy số", "Số đặc biệt"],
+    r.tickets.map((t, i) => [
+      props.meta.label,
+      r.method_label,
+      method.value === "random" ? "" : r.window,
+      r.after_id,
+      i + 1,
+      fmtTicket(r.product, { numbers: t.numbers.map((x) => x.n) }),
+      t.special ?? "",
+    ]),
+  );
+}
+
 watch(
   () => props.product,
   () => {
     result.value = null;
+    display.value = [];
     backtests.value = [];
-    generate();
+    include.value = "";
+    exclude.value = "";
+    windowDraws.value = isKeno.value ? 1000 : 100;
     runBacktest();
   },
   { immediate: true },
 );
-watch(size, () => {
-  generate();
+watch([size, windowDraws], () => {
+  display.value = [];
+  result.value = null;
   runBacktest();
 });
-watch(method, generate);
 
-const maxHits = computed(() =>
-  Math.max(1, ...backtests.value.flatMap((b) => b.hits_distribution.map((h) => h.draws))),
-);
+const maxHits = computed(() => Math.max(1, ...backtests.value.flatMap((b) => b.hits_distribution.map((h) => h.draws))));
 </script>
 
 <template>
@@ -84,14 +180,18 @@ const maxHits = computed(() =>
 
     <p class="notice">
       Kết quả xổ số là <b>ngẫu nhiên và độc lập</b> giữa các kỳ: không phương pháp nào dự đoán được số sẽ về hay
-      làm tăng xác suất trúng. Các gợi ý dưới đây chỉ là cách chọn số dựa trên thống kê quá khứ, để tham khảo cho vui.
-      Bảng <i>Kiểm chứng</i> bên dưới cho thấy điều đó trên dữ liệu thật.
+      làm tăng xác suất trúng. Gợi ý chỉ là cách chọn số dựa trên thống kê quá khứ, để tham khảo cho vui.
     </p>
 
-    <div class="filters" style="margin-bottom: 12px">
+    <div class="filters" style="margin-bottom: 8px">
       <span class="muted">{{ methods.find((m) => m.key === method).hint }}</span>
       <span style="flex: 1" />
-      <label v-if="isKeno">Số lượng số/vé
+      <label v-if="usesWindow">Thống kê trên
+        <select v-model.number="windowDraws">
+          <option v-for="o in windowOptions" :key="o.v" :value="o.v">{{ o.l }}</option>
+        </select>
+      </label>
+      <label v-if="isKeno">Số/vé
         <select v-model.number="size">
           <option v-for="n in 10" :key="n" :value="n">{{ n }}</option>
         </select>
@@ -101,45 +201,61 @@ const maxHits = computed(() =>
           <option v-for="n in [1, 3, 5, 10]" :key="n" :value="n">{{ n }}</option>
         </select>
       </label>
-      <button class="primary" :disabled="loading" @click="generate">{{ loading ? "Đang tạo…" : "Tạo gợi ý mới" }}</button>
+      <button class="link" @click="showAdvanced = !showAdvanced">{{ showAdvanced ? "Ẩn tuỳ chọn" : "Tuỳ chọn thêm" }}</button>
+    </div>
+    <div v-if="showAdvanced" class="filters advanced">
+      <label>Luôn có các số
+        <input v-model="include" :placeholder="is3d ? 'vd: 123' : 'vd: 7, 15'" />
+      </label>
+      <label>Loại trừ các số
+        <input v-model="exclude" :placeholder="is3d ? 'vd: 000, 999' : 'vd: 1, 2, 3'" />
+      </label>
+      <span class="muted small">Nhập các số cách nhau bởi dấu phẩy, trong khoảng {{ meta.min_value }}–{{ meta.max_value }}.</span>
+    </div>
+
+    <div class="spin-row">
+      <button class="spin-btn" :disabled="loading" @click="generate">
+        <span class="dice" :class="{ rolling: loading }">🎲</span>
+        {{ loading ? "Đang quay…" : "Quay gợi ý" }}
+      </button>
+      <button v-if="result && !loading" @click="exportCurrent">⬇ Xuất CSV</button>
+      <span v-if="savedNote && !loading" class="small muted">{{ savedNote }}</span>
     </div>
 
     <p v-if="error" class="error">{{ error }}</p>
-    <template v-if="result">
-      <table>
-        <tbody>
-          <tr v-for="(t, i) in result.tickets" :key="i">
-            <td style="width: 60px" class="muted">Vé {{ i + 1 }}</td>
-            <td>
-              <div class="balls">
-                <span
-                  v-for="x in t.numbers"
-                  :key="x.n"
-                  class="ball"
-                  :class="{ hot: x.hot && !x.cold, cold: x.cold && !x.hot }"
-                  :title="x.hot ? 'Số nóng' : x.cold ? 'Số lâu chưa về' : ''"
-                  :style="is3d ? { width: '44px', borderRadius: '8px' } : null"
-                >{{ pad(x.n) }}</span>
-                <template v-if="t.special !== undefined">
-                  <span class="muted small" style="align-self: center">+ số đặc biệt</span>
-                  <span class="ball bonus">{{ t.special }}</span>
-                </template>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      <p class="small muted">
-        Dựa trên {{ fmtInt(result.based_on_draws) }} kỳ; "nóng"/"lâu chưa về" tính trên {{ fmtInt(result.window) }} kỳ gần nhất.
-        <span class="ball hot mini">n</span> số nóng ·
-        <span class="ball cold mini">n</span> số lâu chưa về
-      </p>
-    </template>
+
+    <table v-if="display.length" class="tickets">
+      <tbody>
+        <tr v-for="(t, i) in display" :key="i">
+          <td style="width: 60px" class="muted">Vé {{ i + 1 }}</td>
+          <td>
+            <div class="balls">
+              <span
+                v-for="(b, j) in t.balls"
+                :key="j"
+                class="ball"
+                :class="{ rolling: b.rolling, landed: !b.rolling, hot: !b.rolling && b.hot && !b.cold, cold: !b.rolling && b.cold && !b.hot, wide: is3d }"
+                :title="b.rolling ? '' : b.hot ? 'Tỷ lệ ra cao' : b.cold ? 'Lâu chưa về' : ''"
+              >{{ pad(b.v) }}</span>
+              <template v-if="t.special">
+                <span class="muted small" style="align-self: center">+ đặc biệt</span>
+                <span class="ball bonus" :class="{ rolling: t.special.rolling, landed: !t.special.rolling }">{{ t.special.v }}</span>
+              </template>
+            </div>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <p v-if="result && !loading" class="small muted">
+      Dựa trên {{ fmtInt(result.based_on_draws) }} kỳ<template v-if="method !== 'random'">; thống kê trên
+      {{ result.window >= 20000 ? "toàn bộ" : fmtInt(result.window) }} kỳ gần nhất</template>.
+      <span class="ball hot mini">n</span> tỷ lệ ra cao ·
+      <span class="ball cold mini">n</span> lâu chưa về
+    </p>
 
     <h3>Kiểm chứng: nếu đã dùng các cách này cho các kỳ vừa qua</h3>
     <p class="small muted">
-      Với mỗi kỳ, tạo 1 vé chỉ từ dữ liệu <i>trước</i> kỳ đó, rồi đếm số trùng với kết quả thật.
-      So sánh với mức trung bình của một vé chọn ngẫu nhiên.
+      Với mỗi kỳ, tạo 1 vé chỉ từ dữ liệu <i>trước</i> kỳ đó rồi đếm số trùng với kết quả thật, so với một vé chọn ngẫu nhiên.
     </p>
     <p v-if="btLoading" class="muted small">Đang tính…</p>
     <table v-else-if="backtests.length">
@@ -186,11 +302,39 @@ const maxHits = computed(() =>
 }
 h3 { font-size: 14px; margin: 20px 0 4px; }
 .filters label { display: inline-flex; gap: 6px; align-items: center; }
-.filters select { font: inherit; font-size: 13px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; }
-button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.filters select, .filters input { font: inherit; font-size: 13px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; }
+.advanced { background: #f8f9fb; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
+button.link { border: none; background: none; color: var(--blue); cursor: pointer; font-size: 13px; padding: 0; }
+.spin-row { display: flex; align-items: center; gap: 12px; margin: 10px 0 12px; flex-wrap: wrap; }
+.spin-row > button:not(.spin-btn) { font: inherit; font-size: 13px; padding: 6px 12px; border: 1px solid var(--border); background: var(--card); border-radius: 6px; cursor: pointer; }
+.spin-btn {
+  font: inherit; font-size: 15px; font-weight: 700;
+  padding: 10px 22px; border-radius: 999px; border: none; cursor: pointer;
+  color: #fff; background: linear-gradient(135deg, #e11d2e, #f97316);
+  box-shadow: 0 4px 14px rgba(225, 29, 46, 0.35);
+  display: inline-flex; align-items: center; gap: 8px;
+  transition: transform 0.1s;
+}
+.spin-btn:hover:not(:disabled) { transform: translateY(-1px) scale(1.02); }
+.spin-btn:active:not(:disabled) { transform: scale(0.97); }
+.spin-btn:disabled { opacity: 0.85; cursor: progress; }
+.dice { display: inline-block; }
+.dice.rolling { animation: tumble 0.5s linear infinite; }
+@keyframes tumble { to { transform: rotate(360deg); } }
+
+.tickets .ball { transition: background 0.2s, color 0.2s; }
+.ball.wide { width: 44px; border-radius: 8px; }
+.ball.rolling {
+  background: #f1f2f5; color: #9aa1ad;
+  animation: shake 0.18s ease-in-out infinite alternate;
+  filter: blur(0.4px);
+}
+.ball.landed { animation: pop 0.35s cubic-bezier(0.2, 1.6, 0.4, 1); }
+@keyframes shake { from { transform: translateY(-2px) rotate(-6deg); } to { transform: translateY(2px) rotate(6deg); } }
+@keyframes pop { 0% { transform: scale(0.4); } 100% { transform: scale(1); } }
 .ball.hot { background: var(--accent); color: #fff; }
 .ball.cold { background: #dbeafe; color: var(--blue); }
-.ball.mini { width: 18px; height: 18px; font-size: 10px; vertical-align: middle; }
+.ball.mini { width: 18px; height: 18px; font-size: 10px; vertical-align: middle; animation: none; }
 .dist { display: flex; align-items: flex-end; gap: 3px; height: 40px; }
 .dist-col { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; width: 18px; font-size: 10px; color: var(--muted); }
 .dist-bar { width: 100%; background: var(--accent); border-radius: 2px 2px 0 0; min-height: 1px; }

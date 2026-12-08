@@ -12,7 +12,7 @@ from vietlott.api.data import ProductMeta, load
 
 METHODS = {
     "random": "Ngẫu nhiên",
-    "hot": "Số nóng",
+    "hot": "Tỷ lệ ra cao",
     "cold": "Số lâu chưa về",
     "balanced": "Cân bằng",
 }
@@ -124,18 +124,30 @@ def _is_balanced(meta: ProductMeta, ticket: list[int]) -> bool:
     return abs(odd - k / 2) <= 1 and abs(low - k / 2) <= 1
 
 
-def _ticket(meta: ProductMeta, stats: Stats, method: str, size: int, rng: random.Random) -> list[int]:
-    weights = stats.weights(method)
-    ticket = _weighted_sample(weights, size, rng)
+def _ticket(
+    meta: ProductMeta,
+    stats: Stats,
+    method: str,
+    size: int,
+    rng: random.Random,
+    include: frozenset[int] = frozenset(),
+    exclude: frozenset[int] = frozenset(),
+) -> list[int]:
+    weights = {n: w for n, w in stats.weights(method).items() if n not in include and n not in exclude}
+
+    def draw() -> list[int]:
+        return sorted([*include, *_weighted_sample(weights, size - len(include), rng)])
+
+    ticket = draw()
     if method == "balanced":
         for _ in range(200):
             if _is_balanced(meta, ticket):
                 break
-            ticket = _weighted_sample(weights, size, rng)
+            ticket = draw()
     return ticket
 
 
-def _check(meta: ProductMeta, method: str, size: int | None) -> tuple[TicketRule, int]:
+def _check(meta: ProductMeta, method: str, size: int | None, window: int | None) -> tuple[TicketRule, int, int]:
     if not supported(meta):
         raise ValueError(f"suggestions are not available for {meta.key}")
     if method not in METHODS:
@@ -144,15 +156,46 @@ def _check(meta: ProductMeta, method: str, size: int | None) -> tuple[TicketRule
     size = rule.size if size is None else size
     if not rule.min_size <= size <= rule.max_size:
         raise ValueError(f"size must be between {rule.min_size} and {rule.max_size} for {meta.key}")
-    return rule, size
+    window = rule.window if window is None else window
+    if not 10 <= window <= 20000:
+        raise ValueError("window must be between 10 and 20000 draws")
+    return rule, size, window
 
 
-def suggest(meta: ProductMeta, method: str, tickets: int, size: int | None, seed: int | None) -> dict:
-    """Generate `tickets` suggestions from all draws so far."""
-    rule, size = _check(meta, method, size)
+def _check_numbers(meta: ProductMeta, size: int, include: list[int], exclude: list[int]) -> None:
+    for n in [*include, *exclude]:
+        if not meta.min_value <= n <= meta.max_value:
+            raise ValueError(f"number {n} is outside {meta.min_value}-{meta.max_value}")
+    if len(set(include)) > size:
+        raise ValueError(f"at most {size} required numbers")
+    if set(include) & set(exclude):
+        raise ValueError("a number cannot be both required and excluded")
+    available = meta.max_value - meta.min_value + 1 - len(set(include) | set(exclude))
+    if available < size - len(set(include)):
+        raise ValueError("too many excluded numbers")
+
+
+def suggest(
+    meta: ProductMeta,
+    method: str,
+    tickets: int,
+    size: int | None,
+    seed: int | None,
+    window: int | None = None,
+    include: list[int] | None = None,
+    exclude: list[int] | None = None,
+) -> dict:
+    """Generate `tickets` suggestions from all draws so far.
+
+    `window`: past draws used for the hot/cold statistics; `include`: numbers put on every ticket;
+    `exclude`: numbers never picked.
+    """
+    rule, size, window = _check(meta, method, size, window)
+    include, exclude = sorted(set(include or [])), sorted(set(exclude or []))
+    _check_numbers(meta, size, include, exclude)
     rng = random.Random(seed)
     history = _history(meta)
-    stats = Stats(meta, rule.window)
+    stats = Stats(meta, window)
     specials: Counter[int] = Counter()
     for numbers, special in history:
         stats.add(numbers)
@@ -162,32 +205,41 @@ def suggest(meta: ProductMeta, method: str, tickets: int, size: int | None, seed
 
     out = []
     for _ in range(tickets):
-        nums = _ticket(meta, stats, method, size, rng)
+        nums = _ticket(meta, stats, method, size, rng, frozenset(include), frozenset(exclude))
         item = {"numbers": [{"n": n, "hot": n in hot, "cold": n in cold} for n in nums]}
         if rule.special:
             item["special"] = rng.randint(*rule.special)
         out.append(item)
+    latest = load(meta).row(0, named=True)
     return {
         "product": meta.key,
         "method": method,
         "method_label": METHODS[method],
         "size": size,
-        "window": rule.window,
+        "window": window,
+        "include": include,
+        "exclude": exclude,
         "based_on_draws": len(history),
+        # the suggestion is for the first draw after this one
+        "after_id": latest["id"],
+        "after_id_num": latest["id_num"],
+        "after_date": str(latest["date"]),
         "special_range": rule.special,
         "tickets": out,
     }
 
 
-def backtest(meta: ProductMeta, method: str, draws: int, size: int | None, seed: int = 7) -> dict:
+def backtest(
+    meta: ProductMeta, method: str, draws: int, size: int | None, window: int | None = None, seed: int = 7
+) -> dict:
     """Replay the last `draws` draws: before each one, make a ticket from earlier draws only and count hits."""
-    rule, size = _check(meta, method, size)
+    rule, size, window = _check(meta, method, size, window)
     rng = random.Random(seed)
     history = _history(meta)
     draws = min(draws, max(0, len(history) - 1))
     start = len(history) - draws
 
-    stats = Stats(meta, rule.window)
+    stats = Stats(meta, window)
     for numbers, _ in history[:start]:
         stats.add(numbers)
 
@@ -210,6 +262,7 @@ def backtest(meta: ProductMeta, method: str, draws: int, size: int | None, seed:
         "method": method,
         "method_label": METHODS[method],
         "size": size,
+        "window": window,
         "draws": draws,
         "avg_hits": round(total_hits / draws, 4) if draws else 0,
         # a random ticket of `size` numbers hits size * drawn / universe numbers on average

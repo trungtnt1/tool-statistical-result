@@ -61,6 +61,23 @@ def get_gaps(product: str) -> dict:
     return data.gaps(_meta(product))
 
 
+def _int_list(text: str) -> list[int]:
+    try:
+        return [int(x) for x in text.replace(" ", ",").split(",") if x.strip()]
+    except ValueError as e:
+        raise ValueError(f"expected comma separated numbers, got {text!r}") from e
+
+
+@app.get("/api/products/{product}/next-draws")
+def get_next_draws(product: str, after: str = Query(..., description="comma separated numeric draw ids")) -> dict:
+    """The first draw after each given id: used to compare saved suggestions with the real result."""
+    try:
+        ids = _int_list(after)[:200]
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {str(k): v for k, v in data.next_draws(_meta(product), ids).items()}
+
+
 @app.get("/api/products/{product}/suggest")
 def get_suggest(
     product: str,
@@ -68,10 +85,15 @@ def get_suggest(
     tickets: int = Query(5, ge=1, le=20),
     size: int | None = Query(None, ge=1, le=10, description="numbers per ticket (Keno: 1-10)"),
     seed: int | None = Query(None, description="fix it to get the same suggestions again"),
+    window: int | None = Query(None, description="past draws used for hot/cold statistics"),
+    include: str = Query("", description="comma separated numbers put on every ticket"),
+    exclude: str = Query("", description="comma separated numbers never picked"),
 ) -> dict:
     """Suggested tickets built from past statistics. Draws are random: this does not raise the odds."""
     try:
-        return suggest.suggest(_meta(product), method, tickets, size, seed)
+        return suggest.suggest(
+            _meta(product), method, tickets, size, seed, window, _int_list(include), _int_list(exclude)
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -82,10 +104,11 @@ def get_backtest(
     method: str = Query("balanced"),
     draws: int = Query(200, ge=10, le=2000),
     size: int | None = Query(None, ge=1, le=10),
+    window: int | None = Query(None),
 ) -> dict:
     """How a suggestion method would have done on the last `draws` draws, against the random expectation."""
     try:
-        return suggest.backtest(_meta(product), method, draws, size)
+        return suggest.backtest(_meta(product), method, draws, size, window)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 

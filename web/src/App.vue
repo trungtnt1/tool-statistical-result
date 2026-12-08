@@ -6,6 +6,7 @@ import ResultsPanel from "./components/ResultsPanel.vue";
 import FrequencyPanel from "./components/FrequencyPanel.vue";
 import GapsPanel from "./components/GapsPanel.vue";
 import SuggestPanel from "./components/SuggestPanel.vue";
+import HistoryPanel from "./components/HistoryPanel.vue";
 
 const status = ref(null);
 const error = ref("");
@@ -47,7 +48,10 @@ onMounted(loadStatus);
       <ResultsPanel :product="selected" />
       <FrequencyPanel :product="selected" />
       <GapsPanel :product="selected" />
-      <SuggestPanel v-if="selected !== 'bingo18'" :product="selected" />
+      <template v-if="selected !== 'bingo18'">
+        <SuggestPanel :product="selected" :meta="product" />
+        <HistoryPanel :product="selected" :products="status.products" />
+      </template>
     </template>
   </main>
 </template>

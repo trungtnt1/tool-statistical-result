@@ -101,6 +101,21 @@ def results(meta: ProductMeta, limit: int, offset: int, date_from: str | None, d
     return {"total": total, "limit": limit, "offset": offset, "items": page.to_dicts()}
 
 
+def next_draws(meta: ProductMeta, after_ids: list[int]) -> dict[int, dict | None]:
+    """For each numeric id, the first draw that came after it (None if not drawn yet)."""
+    df = load(meta).sort("id_num")
+    ids = df["id_num"]
+    out: dict[int, dict | None] = {}
+    for after in after_ids:
+        pos = int(ids.search_sorted(after + 1, side="left"))
+        if pos >= df.height:
+            out[after] = None
+            continue
+        row = df.row(pos, named=True)
+        out[after] = {"id": row["id"], "date": str(row["date"]), "result": row["result"], "numbers": row["numbers"]}
+    return out
+
+
 def _window(df: pl.DataFrame, days: int) -> pl.DataFrame:
     if days <= 0:
         return df

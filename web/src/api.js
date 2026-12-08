@@ -12,6 +12,7 @@ export const api = {
   gaps: (p) => get(`/products/${p}/gaps`),
   suggest: (p, params) => get(`/products/${p}/suggest`, params),
   backtest: (p, params) => get(`/products/${p}/backtest`, params),
+  nextDraws: (p, after) => get(`/products/${p}/next-draws`, { after }),
 };
 
 export const fmtInt = (n) => (n ?? 0).toLocaleString("vi-VN");

@@ -27,6 +27,29 @@ def test_seed_makes_suggestions_reproducible() -> None:
     assert suggest.suggest(meta, "hot", 2, None, 42) == suggest.suggest(meta, "hot", 2, None, 42)
 
 
+def test_required_and_excluded_numbers_are_respected() -> None:
+    """Required numbers are on every ticket, excluded ones never, and the target draw is the latest one."""
+    meta = data.get_meta("power_655")
+    out = suggest.suggest(meta, "hot", 10, None, 3, window=30, include=[7, 8], exclude=list(range(40, 56)))
+    for ticket in out["tickets"]:
+        nums = {x["n"] for x in ticket["numbers"]}
+        assert {7, 8} <= nums
+        assert not nums & set(range(40, 56))
+    assert out["window"] == 30
+    assert out["after_id"] == data.summary(meta)["last_id"]
+    with pytest.raises(ValueError):
+        suggest.suggest(meta, "random", 1, None, None, include=[5], exclude=[5])
+
+
+def test_next_draws_finds_the_following_draw() -> None:
+    """next_draws returns the draw right after an id, and None after the latest draw."""
+    meta = data.get_meta("power_655")
+    last = data.load(meta)["id_num"].max()
+    out = data.next_draws(meta, [last - 1, last])
+    assert out[last - 1]["id"] == data.summary(meta)["last_id"]
+    assert out[last] is None
+
+
 def test_backtest_counts_every_draw() -> None:
     """The hit distribution covers every replayed draw and the random expectation is right for 6/55."""
     meta = data.get_meta("power_655")
