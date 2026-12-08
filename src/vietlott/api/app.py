@@ -12,7 +12,7 @@ from vietlott.config.products import data_dir
 
 repo_root = data_dir.parent
 web_dist = repo_root / "web" / "dist"
-crawl_status_file = repo_root / "logs" / "crawl_status.json"
+crawl_status_file = data_dir / "crawl_status.json"
 
 app = FastAPI(title="Vietlott Data API", version="1.0.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET"], allow_headers=["*"])
