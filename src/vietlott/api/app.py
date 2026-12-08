@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
-from vietlott.api import data
+from vietlott.api import data, suggest
 from vietlott.config.products import data_dir
 
 repo_root = data_dir.parent
@@ -59,6 +59,35 @@ def get_frequency(product: str, days: int = Query(0, ge=0, description="last N d
 def get_gaps(product: str) -> dict:
     """Days since each number last appeared."""
     return data.gaps(_meta(product))
+
+
+@app.get("/api/products/{product}/suggest")
+def get_suggest(
+    product: str,
+    method: str = Query("balanced", description="random | hot | cold | balanced"),
+    tickets: int = Query(5, ge=1, le=20),
+    size: int | None = Query(None, ge=1, le=10, description="numbers per ticket (Keno: 1-10)"),
+    seed: int | None = Query(None, description="fix it to get the same suggestions again"),
+) -> dict:
+    """Suggested tickets built from past statistics. Draws are random: this does not raise the odds."""
+    try:
+        return suggest.suggest(_meta(product), method, tickets, size, seed)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.get("/api/products/{product}/backtest")
+def get_backtest(
+    product: str,
+    method: str = Query("balanced"),
+    draws: int = Query(200, ge=10, le=2000),
+    size: int | None = Query(None, ge=1, le=10),
+) -> dict:
+    """How a suggestion method would have done on the last `draws` draws, against the random expectation."""
+    try:
+        return suggest.backtest(_meta(product), method, draws, size)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @app.get("/api/status")

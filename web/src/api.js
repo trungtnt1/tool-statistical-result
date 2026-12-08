@@ -10,6 +10,8 @@ export const api = {
   results: (p, params) => get(`/products/${p}/results`, params),
   frequency: (p, days) => get(`/products/${p}/frequency`, { days }),
   gaps: (p) => get(`/products/${p}/gaps`),
+  suggest: (p, params) => get(`/products/${p}/suggest`, params),
+  backtest: (p, params) => get(`/products/${p}/backtest`, params),
 };
 
 export const fmtInt = (n) => (n ?? 0).toLocaleString("vi-VN");
