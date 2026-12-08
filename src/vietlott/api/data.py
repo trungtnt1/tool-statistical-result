@@ -1,0 +1,176 @@
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Lock
+
+import pendulum
+import polars as pl
+
+from vietlott.config.products import data_dir
+
+TZ = "Asia/Ho_Chi_Minh"
+
+
+@dataclass(frozen=True)
+class ProductMeta:
+    """Describe how one product's data file is read and analysed."""
+
+    key: str
+    label: str
+    file: str
+    kind: str  # "numbers" (list of ints) or "prizes" (dict of prize -> list of 3-digit strings)
+    min_value: int
+    max_value: int
+    main_size: int  # how many leading numbers of `result` are the main draw (rest are bonus/special)
+
+
+PRODUCTS: dict[str, ProductMeta] = {
+    m.key: m
+    for m in [
+        ProductMeta("power_655", "Power 6/55", "power655.jsonl", "numbers", 1, 55, 6),
+        ProductMeta("power_645", "Mega 6/45", "power645.jsonl", "numbers", 1, 45, 6),
+        ProductMeta("power_535", "Power 5/35", "power535.jsonl", "numbers", 1, 35, 5),
+        ProductMeta("keno", "Keno", "keno.jsonl", "numbers", 1, 80, 20),
+        ProductMeta("bingo18", "Bingo18", "bingo18.jsonl", "numbers", 1, 6, 3),
+        ProductMeta("3d", "Max 3D", "3d.jsonl", "prizes", 0, 999, 0),
+        ProductMeta("3d_pro", "Max 3D Pro", "3d_pro.jsonl", "prizes", 0, 999, 0),
+    ]
+}
+
+
+def get_meta(product: str) -> ProductMeta:
+    """Return the metadata of a product or raise ValueError when unknown."""
+    if product not in PRODUCTS:
+        raise ValueError(f"unknown product {product!r}, expected one of {list(PRODUCTS)}")
+    return PRODUCTS[product]
+
+
+def data_path(meta: ProductMeta) -> Path:
+    """Return the NDJSON file of a product."""
+    return data_dir / meta.file
+
+
+_cache: dict[str, tuple[float, pl.DataFrame]] = {}
+_lock = Lock()
+
+
+def load(meta: ProductMeta) -> pl.DataFrame:
+    """Load a product's draws sorted newest first, with a flat `numbers` list column; reloads when the file changes."""
+    path = data_path(meta)
+    mtime = path.stat().st_mtime
+    with _lock:
+        cached = _cache.get(meta.key)
+        if cached and cached[0] == mtime:
+            return cached[1]
+
+    if meta.kind == "numbers":
+        df = pl.read_ndjson(path, infer_schema_length=None)
+        df = df.with_columns(pl.col("result").list.head(meta.main_size).alias("numbers"))
+    else:
+        df = pl.read_ndjson(path, infer_schema_length=None)
+        prize_cols = df.schema["result"].fields
+        df = df.with_columns(
+            pl.concat_list([pl.col("result").struct.field(f.name) for f in prize_cols])
+            .list.eval(pl.element().cast(pl.Int64, strict=False))
+            .alias("numbers")
+        )
+
+    df = df.with_columns(
+        pl.col("date").str.to_date(),
+        pl.col("id").cast(pl.String).str.replace("#", "").cast(pl.Int64).alias("id_num"),
+    ).sort(["date", "id_num"], descending=True)
+
+    with _lock:
+        _cache[meta.key] = (mtime, df)
+    return df
+
+
+def today() -> pendulum.Date:
+    """Today's date in Vietnam."""
+    return pendulum.now(tz=TZ).date()
+
+
+def results(meta: ProductMeta, limit: int, offset: int, date_from: str | None, date_to: str | None) -> dict:
+    """Return a page of draws, newest first, optionally filtered by date range."""
+    df = load(meta)
+    if date_from:
+        df = df.filter(pl.col("date") >= pl.lit(date_from).str.to_date())
+    if date_to:
+        df = df.filter(pl.col("date") <= pl.lit(date_to).str.to_date())
+    total = df.height
+    page = df.slice(offset, limit).drop("numbers", "id_num").with_columns(pl.col("date").cast(pl.String))
+    return {"total": total, "limit": limit, "offset": offset, "items": page.to_dicts()}
+
+
+def _window(df: pl.DataFrame, days: int) -> pl.DataFrame:
+    if days <= 0:
+        return df
+    start = today().subtract(days=days - 1)
+    return df.filter(pl.col("date") >= pl.lit(start.to_date_string()).str.to_date())
+
+
+def frequency(meta: ProductMeta, days: int) -> dict:
+    """Count how often each number appeared in the main draw over the last `days` days (0 = all time)."""
+    df = _window(load(meta), days)
+    counts = df.select(pl.col("numbers").explode().alias("number")).drop_nulls().group_by("number").len("count")
+    universe = pl.DataFrame({"number": range(meta.min_value, meta.max_value + 1)}, schema={"number": pl.Int64})
+    out = universe.join(counts, on="number", how="left").with_columns(pl.col("count").fill_null(0)).sort("number")
+    total = int(out["count"].sum())
+    out = out.with_columns((pl.col("count") / max(total, 1) * 100).round(3).alias("pct"))
+    return {"days": days, "draws": df.height, "total_numbers": total, "items": out.to_dicts()}
+
+
+def gaps(meta: ProductMeta) -> dict:
+    """For each number: the last draw it appeared in, how many days ago, and how many draws have passed since."""
+    df = load(meta).with_row_index("draws_since")
+    last = (
+        df.select("draws_since", "date", "id", pl.col("numbers").alias("number"))
+        .explode("number")
+        .drop_nulls("number")
+        .sort("draws_since")
+        .group_by("number")
+        .first()
+        .rename({"date": "last_date", "id": "last_id"})
+    )
+    universe = pl.DataFrame({"number": range(meta.min_value, meta.max_value + 1)}, schema={"number": pl.Int64})
+    ref = pl.lit(today().to_date_string()).str.to_date()
+    out = (
+        universe.join(last, on="number", how="left")
+        .with_columns((ref - pl.col("last_date")).dt.total_days().alias("days_since"))
+        .with_columns(pl.col("last_date").cast(pl.String))
+        .sort("draws_since", descending=True, nulls_last=False)
+    )
+    return {"as_of": today().to_date_string(), "total_draws": df.height, "items": out.to_dicts()}
+
+
+def _missing_recent(df: pl.DataFrame, days: int) -> int:
+    ids = _window(df, days)["id_num"]
+    if ids.len() == 0:
+        return 0
+    return max(int(ids.max() - ids.min() + 1) - ids.n_unique(), 0)
+
+
+def summary(meta: ProductMeta) -> dict:
+    """Basic statistics and data-quality figures of one product."""
+    path = data_path(meta)
+    df = load(meta)
+    ids = df["id_num"]
+    expected = int(ids.max() - ids.min() + 1) if df.height else 0
+    unique = ids.n_unique()
+    latest = df.row(0, named=True) if df.height else None
+    return {
+        "key": meta.key,
+        "label": meta.label,
+        "kind": meta.kind,
+        "min_value": meta.min_value,
+        "max_value": meta.max_value,
+        "records": df.height,
+        "draw_days": df["date"].n_unique(),
+        "first_date": str(df["date"].min()),
+        "last_date": str(df["date"].max()),
+        "first_id": df.row(df.height - 1, named=True)["id"] if df.height else None,
+        "last_id": latest["id"] if latest else None,
+        "missing_ids": max(expected - unique, 0),
+        "missing_ids_30d": _missing_recent(df, 30),
+        "duplicate_ids": df.height - unique,
+        "file_updated_at": pendulum.from_timestamp(path.stat().st_mtime, tz=TZ).to_iso8601_string(),
+    }
