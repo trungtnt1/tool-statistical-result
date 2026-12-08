@@ -27,17 +27,18 @@ if ($Remove) {
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries `
     -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew
 
-$crawlAction = New-ScheduledTaskAction -Execute "powershell.exe" -WorkingDirectory $root `
-    -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$root\bin\crawl_daily.ps1`""
+# conhost --headless gives the scripts a console without any window. A plain "powershell -WindowStyle Hidden"
+# opens in Windows Terminal on Windows 11, and closing that window kills the run (exit 0xC000013A).
+$crawlAction = New-ScheduledTaskAction -Execute "conhost.exe" -WorkingDirectory $root `
+    -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$root\bin\crawl_daily.ps1`""
 $triggers = $Times | ForEach-Object { New-ScheduledTaskTrigger -Daily -At $_ }
 Register-ScheduledTask -TaskName $crawlTask -Action $crawlAction -Trigger $triggers -Settings $settings `
     -Description "Crawl Vietlott results into $root\data" -Force | Out-Null
 Write-Output "Registered: $crawlTask at $($Times -join ', ') daily"
 
 if ($Server) {
-    # started through a hidden PowerShell so no console window stays open on the desktop
-    $serverAction = New-ScheduledTaskAction -Execute "powershell.exe" -WorkingDirectory $root `
-        -Argument "-NoProfile -WindowStyle Hidden -Command `"& '$root\.venv\Scripts\vietlott-api.exe' --host 0.0.0.0 --port 8000`""
+    $serverAction = New-ScheduledTaskAction -Execute "conhost.exe" -WorkingDirectory $root `
+        -Argument "--headless `"$root\.venv\Scripts\vietlott-api.exe`" --host 0.0.0.0 --port 8000"
     $serverSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries `
         -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskName $serverTask -Action $serverAction -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) `
