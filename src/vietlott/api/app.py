@@ -151,13 +151,17 @@ def post_refresh(product: str) -> dict:
 if web_dist.exists():
     app.mount("/assets", StaticFiles(directory=web_dist / "assets"), name="assets")
 
+    # index.html names the hashed asset files of the current build: never let a browser keep an old copy,
+    # or after a new deploy it asks for assets that no longer exist and the page stays blank
+    NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str) -> FileResponse:
         """Serve the built Vue app; unknown paths fall back to index.html."""
         file = (web_dist / path).resolve()
-        if path and file.is_file() and file.is_relative_to(web_dist.resolve()):
+        if path and file.is_file() and file.is_relative_to(web_dist.resolve()) and file.name != "index.html":
             return FileResponse(file)
-        return FileResponse(web_dist / "index.html")
+        return FileResponse(web_dist / "index.html", headers=NO_CACHE)
 
 
 @click.command()

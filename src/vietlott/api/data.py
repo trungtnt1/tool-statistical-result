@@ -272,5 +272,20 @@ def summary(meta: ProductMeta) -> dict:
         "missing_ids": max(expected - unique, 0),
         "missing_ids_30d": _missing_recent(df, 30),
         "duplicate_ids": df.height - unique,
-        "file_updated_at": pendulum.from_timestamp(path.stat().st_mtime, tz=TZ).to_iso8601_string(),
+        "file_updated_at": _updated_at(path),
     }
+
+
+def _updated_at(path: Path) -> str | None:
+    """When a data file was last written. Deployments such as Vercel reset file times to a fixed old date,
+    so fall back to the end of the last scheduled crawl recorded in data/crawl_status.json."""
+    mtime = pendulum.from_timestamp(path.stat().st_mtime, tz=TZ)
+    if mtime.year >= 2024:
+        return mtime.to_iso8601_string()
+    import json
+
+    status = data_dir / "crawl_status.json"
+    try:
+        return json.loads(status.read_text(encoding="utf-8-sig")).get("finished_at")
+    except (OSError, ValueError):
+        return None
