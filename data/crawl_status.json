@@ -1,37 +1,37 @@
 ﻿{
-    "started_at":  "2026-12-08T13:00:00.6541387+07:00",
-    "finished_at":  "2026-12-08T13:00:54.3718040+07:00",
+    "started_at":  "2026-12-09T08:48:36.3825667+07:00",
+    "finished_at":  "2026-12-09T08:50:44.9172525+07:00",
     "failed":  [
 
                ],
     "products":  {
                      "power_655":  {
                                        "ok":  true,
-                                       "seconds":  7.5
+                                       "seconds":  55.3
                                    },
                      "power_645":  {
                                        "ok":  true,
-                                       "seconds":  2.5
+                                       "seconds":  11.6
                                    },
                      "power_535":  {
                                        "ok":  true,
-                                       "seconds":  1.9
+                                       "seconds":  10.1
                                    },
                      "keno":  {
                                   "ok":  true,
-                                  "seconds":  13.5
+                                  "seconds":  23
                               },
                      "3d":  {
                                 "ok":  true,
-                                "seconds":  2.8
+                                "seconds":  6.1
                             },
                      "3d_pro":  {
                                     "ok":  true,
-                                    "seconds":  9.2
+                                    "seconds":  5
                                 },
                      "bingo18":  {
                                      "ok":  true,
-                                     "seconds":  15.8
+                                     "seconds":  16.9
                                  }
                  }
 }
