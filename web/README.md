@@ -47,7 +47,7 @@ Optional `HISTORY_WRITE_KEY` (Vercel env / `.env`): adding or deleting history t
 for it once and keeps it in the browser. Reading stays open.
 
 On first load the web moves the history kept in the browser (older versions) into the database.
-"Xuất CSV & làm mới" only marks entries as exported: they leave the list but still count in the statistics;
+"Xuất CSV" only downloads a file; nothing is removed from the history.
 "Xoá" deletes for good.
 
 | Endpoint | Content |
@@ -63,7 +63,7 @@ For Power 6/55 and Mega 6/45 the server also stores each suggestion's outcome in
 `suggestion_result` as soon as its draw is in `data/` (checked whenever the history is opened):
 `draw_id`, `draw_date`, `draw_numbers`, `bonus` (6/55), `tickets`, `best_hits`, `win_tickets`,
 `is_win` (1 when a ticket matched >= 3 numbers) and `detail` (JSON: matched numbers per ticket).
-Deleting a suggestion deletes its outcome; exporting to CSV keeps it.
+Deleting a suggestion deletes its outcome.
 
 ```sql
 SELECT draw_date, draw_id, product, method_label, draw_numbers, best_hits, win_tickets, tickets

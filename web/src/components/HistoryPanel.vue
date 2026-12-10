@@ -9,7 +9,6 @@ import {
   fmtTicket,
   history,
   loadHistory,
-  markExported,
   removeEntry,
   stamp,
   storage,
@@ -23,7 +22,7 @@ const scope = ref("current"); // current | all
 const draws = ref({}); // { product: { after_id_num: draw | null } }
 const error = ref("");
 const loading = ref(false);
-const exportNote = ref("");
+const showWins = ref(false);
 
 const entries = computed(() =>
   scope.value === "all" ? history.value : history.value.filter((e) => e.product === props.product),
@@ -67,9 +66,6 @@ const rows = computed(() =>
     return { e, draw, tickets, best };
   }),
 );
-// entries exported to CSV leave the list but stay in every statistic below
-const listRows = computed(() => rows.value.filter((r) => !r.e.exported_at));
-const exportedCount = computed(() => rows.value.length - listRows.value.length);
 
 const universe = (p) => {
   const m = props.products.find((x) => x.key === p);
@@ -90,7 +86,7 @@ const summary = computed(() => {
       expected += (t.numbers.length * (drawnCount[r.e.product] ?? 0)) / universe(r.e.product);
     }
   }
-  return { n, avg: n ? hits / n : 0, expected: n ? expected / n : 0, pending: listRows.value.filter((r) => !r.draw).length };
+  return { n, avg: n ? hits / n : 0, expected: n ? expected / n : 0, pending: rows.value.filter((r) => !r.draw).length };
 });
 
 const fmtTime = fmtDateTimeShort;
@@ -198,9 +194,21 @@ const chart = computed(() => {
   return { steps, series: list, reference };
 });
 
+// every winning ticket (>= 3 numbers), latest draw first
+const wins = computed(() => {
+  const out = [];
+  for (const r of [...timeline.value].reverse()) {
+    r.tickets.forEach((t, i) => {
+      if (isWin(r.e.product, t.cmp)) out.push({ key: `${r.e.id}-${i}`, r, t, no: i + 1 });
+    });
+  }
+  return out;
+});
+const isBonus = (p, i) => (p === "power_655" && i === 6) || (p === "power_535" && i === 5);
+
 function exportHistory() {
   const out = [];
-  for (const r of listRows.value) {
+  for (const r of rows.value) {
     r.tickets.forEach((t, i) => {
       out.push([
         fmtTime(r.e.created_at),
@@ -224,10 +232,6 @@ function exportHistory() {
     ["Thời gian gợi ý", "Sản phẩm", "Cách chọn", "Sau kỳ", "Vé", "Dãy số", "Số đặc biệt", "Kỳ kết quả", "Ngày quay", "Kết quả", "Số trùng", "Số lượng trùng", "Ghi chú"],
     out,
   );
-  // the exported entries leave the list; they are kept (marked) so the statistics below stay complete
-  const count = listRows.value.length;
-  markExported(listRows.value.map((r) => r.e.id));
-  exportNote.value = `Đã xuất ${count} lần gợi ý ra CSV và dọn khỏi danh sách. Số liệu thống kê vẫn được giữ.`;
 }
 
 async function refreshAll() {
@@ -237,7 +241,7 @@ async function refreshAll() {
 
 function clearAll() {
   const what = scope.value === "all" ? "toàn bộ lịch sử gợi ý" : `lịch sử gợi ý của sản phẩm này`;
-  if (confirm(`Xoá ${what}, kể cả các lần đã xuất CSV (số liệu thống kê cũng mất)? Không thể hoàn tác.`)) clearHistory(scope.value === "all" ? null : props.product);
+  if (confirm(`Xoá ${what} khỏi database (số liệu thống kê cũng mất)? Không thể hoàn tác.`)) clearHistory(scope.value === "all" ? null : props.product);
 }
 </script>
 
@@ -250,7 +254,7 @@ function clearAll() {
         <button :class="{ on: scope === 'current' }" @click="scope = 'current'">Sản phẩm này</button>
         <button :class="{ on: scope === 'all' }" @click="scope = 'all'">Tất cả</button>
       </span>
-      <button class="tool" :disabled="!listRows.length" @click="exportHistory" title="Tải file CSV rồi dọn các lần gợi ý đã xuất khỏi danh sách (vẫn giữ trong thống kê)">⬇ Xuất CSV &amp; làm mới</button>
+      <button class="tool" :disabled="!rows.length" @click="exportHistory" title="Tải lịch sử đang xem ra file CSV (không xoá gì)">⬇ Xuất CSV</button>
       <button class="tool" @click="refreshAll">↻ Cập nhật</button>
       <button class="tool danger" :disabled="!rows.length" @click="clearAll">Xoá</button>
     </h2>
@@ -258,11 +262,9 @@ function clearAll() {
       Mỗi lần quay gợi ý được lưu vào <b>{{ storageNote || "…" }}</b> và so sánh với kỳ quay ngay sau thời điểm gợi ý.
       <template v-if="storage === 'server'">Lịch sử dùng chung cho mọi máy/trình duyệt mở web này.</template>
       <template v-else-if="storage === 'local'">Máy chủ chưa có database nên lịch sử chỉ nằm trên trình duyệt này.</template>
-      "Xuất CSV &amp; làm mới" tải file CSV rồi dọn các lần gợi ý đã xuất (theo phạm vi đang xem) khỏi danh sách;
-      chúng vẫn được tính trong bảng và biểu đồ thống kê<template v-if="exportedCount"> (đang giữ {{ fmtInt(exportedCount) }} lần đã xuất)</template>.
+      "Xuất CSV" chỉ tải file về máy, không xoá gì khỏi lịch sử.
     </p>
     <p v-if="syncError" class="error">{{ syncError }}</p>
-    <p v-if="exportNote" class="small export-note">{{ exportNote }}</p>
     <p v-if="error" class="error">{{ error }}</p>
 
     <div v-if="summary.n" class="kpis">
@@ -305,7 +307,13 @@ function clearAll() {
         </tbody>
       </table>
 
-      <h3>Tỷ lệ vé trúng cộng dồn sau mỗi lần so sánh</h3>
+      <h3 class="chart-head">
+        Tỷ lệ vé trúng cộng dồn sau mỗi lần so sánh
+        <span class="spacer" />
+        <button class="tool" :class="{ on: showWins }" :disabled="!wins.length" @click="showWins = !showWins">
+          {{ showWins ? "Ẩn chi tiết vé trúng" : `🏆 Xem chi tiết vé trúng (${wins.length})` }}
+        </button>
+      </h3>
       <p class="small muted">
         Mỗi điểm là một lần gợi ý đã có kết quả (cũ → mới); tỷ lệ = số vé trúng (≥ {{ WIN_HITS }} số) / tổng số vé tính đến lần đó,
         nên mỗi lần có vé trúng đường sẽ nhích lên, không trúng thì giảm dần.
@@ -316,13 +324,62 @@ function clearAll() {
         :reference="chart.reference"
         :reference-label="chart.reference !== null ? `Ngẫu nhiên ${chart.reference.toFixed(1)}%` : ''"
       />
+
+      <div v-if="showWins && wins.length" class="wins">
+        <h3>Chi tiết các vé gợi ý trúng (≥ {{ WIN_HITS }} số)</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Ngày quay</th>
+              <th>Kỳ</th>
+              <th v-if="scope === 'all'">Sản phẩm</th>
+              <th>Mô hình dự đoán</th>
+              <th>Số gợi ý (xanh = trùng)</th>
+              <th>Kết quả kỳ quay</th>
+              <th class="num">Trùng</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="w in wins" :key="w.key">
+              <td>
+                <b>{{ fmtDate(w.r.draw.date) }}</b>
+                <div class="small muted">gợi ý {{ fmtTime(w.r.e.created_at) }}</div>
+              </td>
+              <td>{{ w.r.draw.id }}</td>
+              <td v-if="scope === 'all'">{{ w.r.e.product_label }}</td>
+              <td><span class="dot" :style="{ background: methodColors[w.r.e.method] ?? '#b45309' }" />{{ w.r.e.method_label }}</td>
+              <td class="ball-cell">
+                <span
+                  v-for="n in w.t.numbers"
+                  :key="n"
+                  class="ball mini-ball"
+                  :class="{ hit: w.t.cmp.matched.includes(n), miss: !w.t.cmp.matched.includes(n), wide: is3d(w.r.e.product) }"
+                >{{ pad(w.r.e.product, n) }}</span>
+                <div class="small muted">vé {{ w.no }}</div>
+              </td>
+              <td class="ball-cell">
+                <template v-if="!is3d(w.r.e.product)">
+                  <span
+                    v-for="(n, i) in w.r.draw.result"
+                    :key="i"
+                    class="ball mini-ball"
+                    :class="{ bonus: isBonus(w.r.e.product, i), hit: !isBonus(w.r.e.product, i) && w.t.cmp.matched.includes(n) }"
+                  >{{ n }}</span>
+                </template>
+                <template v-else>{{ w.t.cmp.note }}</template>
+              </td>
+              <td class="num">
+                <b class="hit-text">{{ is3d(w.r.e.product) ? "trúng" : `${w.t.cmp.hits}/${w.t.numbers.length}` }}</b>
+                <div v-if="w.t.cmp.note && !is3d(w.r.e.product)" class="small muted">{{ w.t.cmp.note }}</div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </template>
 
-    <p v-if="!listRows.length" class="muted">
-      <template v-if="rows.length">Không còn lần gợi ý nào chưa xuất. Bấm "Quay gợi ý" ở trên để thêm.</template>
-      <template v-else>Chưa có lần gợi ý nào. Bấm "Quay gợi ý" ở trên để bắt đầu.</template>
-    </p>
-    <div v-for="r in listRows" :key="r.e.id" class="entry">
+    <p v-if="!rows.length" class="muted">Chưa có lần gợi ý nào. Bấm "Quay gợi ý" ở trên để bắt đầu.</p>
+    <div v-for="r in rows" :key="r.e.id" class="entry">
       <div class="entry-head">
         <b>{{ fmtTime(r.e.created_at) }}</b>
         <span class="tag">{{ r.e.product_label }}</span>
@@ -377,6 +434,12 @@ function clearAll() {
 .by-method { margin-bottom: 8px; }
 .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; }
 h3 { font-size: 14px; margin: 16px 0 4px; }
-.export-note { color: #15803d; }
+.chart-head { display: flex; align-items: center; gap: 8px; }
+.chart-head .spacer { flex: 1; }
+.tool.on { background: #eef6f0; border-color: #15803d; color: #15803d; }
+.wins { margin-top: 12px; overflow-x: auto; }
+.wins td { vertical-align: middle; }
+.wins .ball-cell { white-space: nowrap; }
+.wins .ball-cell .ball { margin-right: 2px; }
 .x { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 14px; }
 </style>

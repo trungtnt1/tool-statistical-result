@@ -1,6 +1,6 @@
 // Suggestion history: stored in the server's database (shared by every browser and by the local + Vercel
 // web), or in this browser's localStorage when the server has no database.
-// Exporting to CSV only marks entries (`exported_at`): they leave the list but still count in the statistics.
+// Exporting to CSV only downloads a file: nothing is removed from the history.
 import { ref, watch } from "vue";
 
 const KEY = "vietlott.suggestions.v1";
@@ -15,7 +15,7 @@ function readLocal() {
   }
 }
 
-export const history = ref([]); // every entry, newest first, exported ones included
+export const history = ref([]); // every entry, newest first
 export const storage = ref("loading"); // loading | server | local
 export const storageNote = ref("");
 export const syncError = ref("");
@@ -121,14 +121,6 @@ export function removeEntries(ids) {
   const drop = new Set(ids);
   history.value = history.value.filter((e) => !drop.has(e.id));
   write("POST", "/delete", { ids });
-}
-
-/** Exported entries leave the list but stay in the statistics. */
-export function markExported(ids) {
-  const set = new Set(ids);
-  const now = new Date().toISOString();
-  history.value = history.value.map((e) => (set.has(e.id) && !e.exported_at ? { ...e, exported_at: now } : e));
-  write("POST", "/exported", { ids });
 }
 
 export function clearHistory(product) {
