@@ -51,7 +51,9 @@ jobs:
           go-version-file: "crawler/go.mod"
 
       - name: Generate docs
-        run: cd crawler && go run ./cmd/vietlott render-docs && cd .. && uv run --extra dev pytest src/vietlott/tests/test_freshness.py
+        # render-readme too: bin/crawl_daily.ps1 pushes only data/, so readme.md stats go stale
+        # and test_freshness.py (which also checks readme.md) fails without it
+        run: cd crawler && go run ./cmd/vietlott render-readme && go run ./cmd/vietlott render-docs && cd .. && uv run --extra dev pytest src/vietlott/tests/test_freshness.py
 
       - name: Setup Pages
         uses: actions/configure-pages@v4
