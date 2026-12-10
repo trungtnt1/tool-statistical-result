@@ -6,6 +6,9 @@
   then keeps the history in the browser as before.
 
 Exporting to CSV only marks entries as exported: they leave the list but still count in the statistics.
+
+For Power 6/55 and Mega 6/45 the outcome of each suggestion (which draw, its date, how many numbers each
+ticket matched, whether it won) is also stored, in `suggestion_result`, once that draw is in the data.
 """
 
 from __future__ import annotations
@@ -71,7 +74,29 @@ CREATE TABLE IF NOT EXISTS suggestion_history (
 )
 """
 _INDEX = "CREATE INDEX IF NOT EXISTS suggestion_history_product ON suggestion_history (product, created_at)"
+_RESULT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS suggestion_result (
+    suggestion_id TEXT PRIMARY KEY,
+    product       TEXT NOT NULL,
+    method_label  TEXT,
+    suggested_at  TEXT NOT NULL,
+    draw_id       TEXT NOT NULL,
+    draw_date     TEXT NOT NULL,
+    draw_numbers  TEXT NOT NULL,
+    bonus         INTEGER,
+    tickets       INTEGER NOT NULL,
+    best_hits     INTEGER NOT NULL,
+    win_tickets   INTEGER NOT NULL,
+    is_win        INTEGER NOT NULL,
+    detail        TEXT NOT NULL,
+    checked_at    TEXT NOT NULL
+)
+"""
+_RESULT_INDEX = "CREATE INDEX IF NOT EXISTS suggestion_result_product ON suggestion_result (product, draw_date)"
 _ready: set[str] = set()
+
+RESULT_PRODUCTS = ("power_655", "power_645")
+WIN_HITS = 3  # a ticket counts as a win from 3 matching numbers
 
 
 @contextmanager
@@ -94,6 +119,8 @@ def _connect() -> Iterator[tuple[Any, str]]:
         if key not in _ready:
             conn.execute(_SCHEMA)
             conn.execute(_INDEX)
+            conn.execute(_RESULT_SCHEMA)
+            conn.execute(_RESULT_INDEX)
             conn.commit()
             _ready.add(key)
         yield conn, ph
@@ -172,14 +199,113 @@ def delete_entries(ids: list[str]) -> int:
     if not ids:
         return 0
     with _connect() as (conn, ph):
+        conn.execute(f"DELETE FROM suggestion_result WHERE suggestion_id IN ({_in(ph, len(ids))})", tuple(ids))
         return conn.execute(f"DELETE FROM suggestion_history WHERE id IN ({_in(ph, len(ids))})", tuple(ids)).rowcount
 
 
 def clear(product: str | None = None) -> int:
     with _connect() as (conn, ph):
         if product:
+            conn.execute(f"DELETE FROM suggestion_result WHERE product = {ph}", (product,))
             return conn.execute(f"DELETE FROM suggestion_history WHERE product = {ph}", (product,)).rowcount
+        conn.execute("DELETE FROM suggestion_result")
         return conn.execute("DELETE FROM suggestion_history").rowcount
+
+
+def _next_draws(product: str, after_ids: list[int]) -> dict[int, dict | None]:
+    from vietlott.api import data
+
+    return data.next_draws(data.get_meta(product), after_ids)
+
+
+def _outcome(entry: dict, draw: dict) -> tuple:
+    """The suggestion_result row of one suggestion compared with the draw that followed it."""
+    main = [int(n) for n in draw["numbers"]]
+    bonus = int(draw["result"][6]) if entry["product"] == "power_655" and len(draw["result"]) > 6 else None
+    drawn = set(main)
+    detail = []
+    for t in entry.get("tickets") or []:
+        numbers = [int(n) for n in t.get("numbers") or []]
+        matched = [n for n in numbers if n in drawn]
+        detail.append(
+            {
+                "numbers": numbers,
+                "matched": matched,
+                "hits": len(matched),
+                "bonus": bonus is not None and bonus in numbers,
+            }
+        )
+    hits = [d["hits"] for d in detail]
+    wins = sum(h >= WIN_HITS for h in hits)
+    return (
+        str(entry["id"]),
+        entry["product"],
+        entry.get("method_label") or entry.get("method"),
+        str(entry["created_at"]),
+        str(draw["id"]),
+        str(draw["date"]),
+        " ".join(f"{n:02d}" for n in main),
+        bonus,
+        len(detail),
+        max(hits, default=0),
+        wins,
+        int(wins > 0),
+        json.dumps(detail),
+        datetime.now(UTC).isoformat(),
+    )
+
+
+def sync_results() -> int:
+    """Store the outcome of every Power 6/55 / Mega 6/45 suggestion whose draw is now known; returns rows added."""
+    with _connect() as (conn, ph):
+        pending = conn.execute(
+            "SELECT h.data FROM suggestion_history h LEFT JOIN suggestion_result r ON r.suggestion_id = h.id "
+            f"WHERE r.suggestion_id IS NULL AND h.product IN ({_in(ph, len(RESULT_PRODUCTS))})",
+            RESULT_PRODUCTS,
+        ).fetchall()
+        by_product: dict[str, list[dict]] = {}
+        for (body,) in pending:
+            e = json.loads(body)
+            if isinstance(e.get("after_id_num"), int):
+                by_product.setdefault(e["product"], []).append(e)
+        rows = []
+        for product, entries in by_product.items():
+            draws = _next_draws(product, sorted({e["after_id_num"] for e in entries}))
+            rows += [_outcome(e, draws[e["after_id_num"]]) for e in entries if draws.get(e["after_id_num"])]
+        for row in rows:  # psycopg connections have no executemany
+            conn.execute(
+                "INSERT INTO suggestion_result (suggestion_id, product, method_label, suggested_at, draw_id, draw_date, "
+                "draw_numbers, bonus, tickets, best_hits, win_tickets, is_win, detail, checked_at) "
+                f"VALUES ({_in(ph, 14)}) ON CONFLICT (suggestion_id) DO NOTHING",
+                row,
+            )
+        return len(rows)
+
+
+def list_results(product: str | None = None, wins_only: bool = False) -> list[dict]:
+    """Stored outcomes, latest draw first."""
+    cols = (
+        "suggestion_id, product, method_label, suggested_at, draw_id, draw_date, draw_numbers, bonus, "
+        "tickets, best_hits, win_tickets, is_win, detail, checked_at"
+    )
+    with _connect() as (conn, ph):
+        where, args = [], []
+        if product:
+            where.append(f"product = {ph}")
+            args.append(product)
+        if wins_only:
+            where.append("is_win = 1")
+        sql = f"SELECT {cols} FROM suggestion_result"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += f" ORDER BY draw_date DESC, suggested_at DESC LIMIT {MAX_ENTRIES}"
+        out = []
+        for r in conn.execute(sql, tuple(args)).fetchall():
+            row = dict(zip([c.strip() for c in cols.split(",")], r))
+            row["detail"] = json.loads(row["detail"])
+            row["is_win"] = bool(row["is_win"])
+            out.append(row)
+        return out
 
 
 def info() -> dict:

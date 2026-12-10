@@ -14,6 +14,7 @@ def empty_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(history, "repo_root", tmp_path)  # no .env
     monkeypatch.setattr(history, "sqlite_path", tmp_path / "history.sqlite3")
+    monkeypatch.setattr(history, "_next_draws", lambda product, after: {})  # no draw known yet
 
 
 def entry(i: int, product: str = "power_655") -> dict:
@@ -96,3 +97,58 @@ def test_database_url_is_read_from_dotenv(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text('OTHER=1\nDATABASE_URL="postgresql://u:p@host/db"\n', encoding="utf-8")
     assert history.database_url() == "postgresql://u:p@host/db"
     assert history.backend() == "postgres"
+
+
+def test_results_stored_for_power_products_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once the draw is known, 6/55 and 6/45 outcomes are stored; other products and pending draws are not."""
+    draws = {
+        1401: {
+            "id": "01402",
+            "date": "2026-12-03",
+            "numbers": [1, 2, 3, 40, 41, 42],
+            "result": [1, 2, 3, 40, 41, 42, 6],
+        },
+    }
+    monkeypatch.setattr(history, "_next_draws", lambda product, after: {a: draws.get(a) for a in after})
+    e1, e2, e3 = entry(1), entry(2), entry(3, "keno")
+    e1["tickets"].append({"numbers": [1, 9, 10, 11, 12, 13], "special": None})
+    e3["after_id_num"] = 1401
+    api.post_history([e1, e2, e3], None)
+    results = api.get_history_results()["results"]
+    assert [r["suggestion_id"] for r in results] == ["e1"]  # e2 not drawn yet, keno not stored
+    r = results[0]
+    assert (r["draw_id"], r["draw_date"], r["draw_numbers"], r["bonus"]) == (
+        "01402",
+        "2026-12-03",
+        "01 02 03 40 41 42",
+        6,
+    )
+    assert (r["tickets"], r["best_hits"], r["win_tickets"], r["is_win"]) == (2, 3, 1, True)
+    assert r["detail"][0] == {"numbers": [1, 2, 3, 4, 5, 6], "matched": [1, 2, 3], "hits": 3, "bonus": True}
+    assert api.get_history_results(wins_only=True)["results"][0]["suggestion_id"] == "e1"
+    assert history.sync_results() == 0  # stored once
+
+    draws[1402] = {
+        "id": "01403",
+        "date": "2026-12-05",
+        "numbers": [7, 8, 9, 10, 11, 12],
+        "result": [7, 8, 9, 10, 11, 12, 13],
+    }
+    api.get_history()  # opening the history stores newly known outcomes
+    results = {r["suggestion_id"]: r for r in api.get_history_results()["results"]}
+    assert set(results) == {"e1", "e2"} and not results["e2"]["is_win"] and results["e2"]["best_hits"] == 0
+    assert api.get_history_results(wins_only=True)["results"][0]["suggestion_id"] == "e1"
+
+    api.post_history_delete(api.HistoryIds(ids=["e2"]), None)
+    assert [r["suggestion_id"] for r in api.get_history_results()["results"]] == ["e1"]
+    print("results stored")
+
+
+def test_outcome_with_real_draw() -> None:
+    """Against the real 6/55 data: draw 00001 is followed by 00002 (2017-08-03, 4 9 24 25 27 45 | bonus 40)."""
+    from vietlott.api import data
+
+    draw = data.next_draws(data.get_meta("power_655"), [1])[1]
+    e = entry(1) | {"tickets": [{"numbers": [4, 9, 24, 1, 2, 40], "special": None}]}
+    row = history._outcome(e, draw)
+    assert row[4:12] == ("00002", "2017-08-03", "04 09 24 25 27 45", 40, 1, 3, 1, 1)

@@ -57,6 +57,18 @@ On first load the web moves the history kept in the browser (older versions) int
 | `POST /api/history/exported` | `{"ids": [...]}`: mark as exported |
 | `POST /api/history/delete` | `{"ids": [...]}`: delete |
 | `DELETE /api/history?product` | delete all (of one product) |
+| `GET /api/history/results?product&wins_only` | stored outcomes (Power 6/55, Mega 6/45) |
+
+For Power 6/55 and Mega 6/45 the server also stores each suggestion's outcome in the table
+`suggestion_result` as soon as its draw is in `data/` (checked whenever the history is opened):
+`draw_id`, `draw_date`, `draw_numbers`, `bonus` (6/55), `tickets`, `best_hits`, `win_tickets`,
+`is_win` (1 when a ticket matched >= 3 numbers) and `detail` (JSON: matched numbers per ticket).
+Deleting a suggestion deletes its outcome; exporting to CSV keeps it.
+
+```sql
+SELECT draw_date, draw_id, product, method_label, draw_numbers, best_hits, win_tickets, tickets
+FROM suggestion_result WHERE is_win = 1 ORDER BY draw_date DESC;
+```
 
 ## Daily crawl
 

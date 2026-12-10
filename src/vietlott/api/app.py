@@ -183,7 +183,27 @@ def _check_write(key: str | None) -> None:
 def get_history(product: str | None = None) -> dict:
     """Saved suggestions, newest first; `exported_at` is set on the ones already exported to CSV."""
     with _history_errors():
+        _sync_results()
         return {**history.info(), "entries": history.list_entries(product)}
+
+
+def _sync_results() -> None:
+    """Store outcomes of Power 6/55 / Mega 6/45 suggestions whose draw is known; never fails the request."""
+    try:
+        if added := history.sync_results():
+            logger.info(f"stored {added} suggestion result(s)")
+    except history.Unavailable:
+        raise
+    except Exception:
+        logger.exception("could not store suggestion results")
+
+
+@app.get("/api/history/results")
+def get_history_results(product: str | None = None, wins_only: bool = False) -> dict:
+    """Stored outcomes (Power 6/55 and Mega 6/45 only): draw, date, numbers matched per ticket, win (>= 3)."""
+    with _history_errors():
+        _sync_results()
+        return {"win_hits": history.WIN_HITS, "results": history.list_results(product, wins_only)}
 
 
 @app.post("/api/history")
