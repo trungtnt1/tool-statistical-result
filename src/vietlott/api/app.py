@@ -1,21 +1,26 @@
+import hmac
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import click
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
+from pydantic import BaseModel, Field
 
-from vietlott.api import data, refresh, suggest
+from vietlott.api import data, history, refresh, suggest
 from vietlott.config.products import data_dir
 
 repo_root = data_dir.parent
 web_dist = repo_root / "web" / "dist"
 crawl_status_file = data_dir / "crawl_status.json"
+MAX_HISTORY_BATCH = 1000
 
 app = FastAPI(title="Vietlott Data API", version="1.0.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST", "DELETE"], allow_headers=["*"])
 
 
 def _meta(product: str) -> data.ProductMeta:
@@ -146,6 +151,73 @@ def post_refresh(product: str) -> dict:
     except Exception as e:  # network errors, Vietlott blocking, parse errors
         logger.exception(f"refresh {product} failed")
         raise HTTPException(status_code=502, detail=f"Không lấy được kết quả từ Vietlott: {e}") from e
+
+
+# ---- suggestion history (database) ----
+
+
+class HistoryIds(BaseModel):
+    ids: list[str] = Field(default_factory=list, max_length=MAX_HISTORY_BATCH)
+
+
+@contextmanager
+def _history_errors() -> Iterator[None]:
+    try:
+        yield
+    except history.Unavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # database down, wrong DATABASE_URL, ...
+        logger.exception("history database error")
+        raise HTTPException(status_code=502, detail=f"Lỗi database lịch sử gợi ý: {e}") from e
+
+
+def _check_write(key: str | None) -> None:
+    expected = history.write_key()
+    if expected and not (key and hmac.compare_digest(key, expected)):
+        raise HTTPException(status_code=401, detail="Cần mã ghi lịch sử (HISTORY_WRITE_KEY) để thay đổi lịch sử.")
+
+
+@app.get("/api/history")
+def get_history(product: str | None = None) -> dict:
+    """Saved suggestions, newest first; `exported_at` is set on the ones already exported to CSV."""
+    with _history_errors():
+        return {**history.info(), "entries": history.list_entries(product)}
+
+
+@app.post("/api/history")
+def post_history(entries: list[dict], x_history_key: str | None = Header(None)) -> dict:
+    """Save suggestions (an id that already exists is skipped, so re-uploading is safe)."""
+    _check_write(x_history_key)
+    if len(entries) > MAX_HISTORY_BATCH:
+        raise HTTPException(status_code=400, detail=f"at most {MAX_HISTORY_BATCH} entries per request")
+    with _history_errors():
+        return {"added": history.add_entries(entries)}
+
+
+@app.post("/api/history/exported")
+def post_history_exported(body: HistoryIds, x_history_key: str | None = Header(None)) -> dict:
+    """Mark entries as exported to CSV: they leave the list but still count in the statistics."""
+    _check_write(x_history_key)
+    with _history_errors():
+        return {"updated": history.mark_exported(body.ids)}
+
+
+@app.post("/api/history/delete")
+def post_history_delete(body: HistoryIds, x_history_key: str | None = Header(None)) -> dict:
+    """Delete entries for good."""
+    _check_write(x_history_key)
+    with _history_errors():
+        return {"deleted": history.delete_entries(body.ids)}
+
+
+@app.delete("/api/history")
+def delete_history(product: str | None = None, x_history_key: str | None = Header(None)) -> dict:
+    """Delete every entry (of one product, when given), exported ones included."""
+    _check_write(x_history_key)
+    with _history_errors():
+        return {"deleted": history.clear(product)}
 
 
 if web_dist.exists():

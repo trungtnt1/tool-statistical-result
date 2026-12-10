@@ -1,6 +1,6 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { api, fmtInt, fmtTime } from "../api";
+import { api, fmtDate, fmtInt, fmtTime } from "../api";
 import DrawResult from "./DrawResult.vue";
 
 const props = defineProps({
@@ -132,7 +132,7 @@ async function refresh() {
         </thead>
         <tbody>
           <tr v-for="r in data.items" :key="r.id" :class="{ fresh: newIds.has(r.id) }">
-            <td>{{ r.date }}</td>
+            <td>{{ fmtDate(r.date) }}</td>
             <td>{{ r.id }} <span v-if="newIds.has(r.id)" class="tag ok">mới</span></td>
             <td>
               <b class="time">{{ r.draw_time ?? "—" }}</b>

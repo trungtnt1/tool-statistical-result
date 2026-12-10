@@ -1,5 +1,5 @@
 <script setup>
-import { fmtInt, fmtDateTime } from "../api";
+import { fmtDate, fmtInt, fmtDateTime } from "../api";
 
 defineProps({ status: Object, selected: String });
 const emit = defineEmits(["select"]);
@@ -53,10 +53,10 @@ function freshness(p, today) {
           >
             <td><b>{{ p.label }}</b></td>
             <td>{{ p.last_id }}</td>
-            <td>{{ p.last_date }}</td>
+            <td>{{ fmtDate(p.last_date) }}</td>
             <td><span class="tag" :class="freshness(p, status.today).cls">{{ freshness(p, status.today).text }}</span></td>
             <td class="num">{{ fmtInt(p.records) }}</td>
-            <td>{{ p.first_date }}</td>
+            <td>{{ fmtDate(p.first_date) }}</td>
             <td class="num"><span :class="{ tag: true, warn: p.missing_ids_30d > 0 }">{{ fmtInt(p.missing_ids_30d) }}</span></td>
             <td class="num muted">{{ fmtInt(p.missing_ids) }}</td>
             <td class="small muted">{{ fmtDateTime(p.file_updated_at) }}</td>

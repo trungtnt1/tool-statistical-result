@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from "vue";
-import { api, fmtInt } from "../api";
+import { api, fmtDate, fmtInt } from "../api";
 
 const props = defineProps({ product: String });
 const data = ref(null);
@@ -45,7 +45,7 @@ const pad = (n) => (wide.value ? String(n).padStart(3, "0") : n);
                 <td><span class="ball">{{ pad(it.number) }}</span></td>
                 <td class="num"><b>{{ it.draws_since === null ? "chưa từng" : fmtInt(it.draws_since) }}</b></td>
                 <td class="num">{{ it.days_since ?? "—" }}</td>
-                <td class="small muted">{{ it.last_date ?? "—" }} · {{ it.last_id ?? "" }}</td>
+                <td class="small muted">{{ fmtDate(it.last_date) }} · {{ it.last_id ?? "" }}</td>
               </tr>
             </tbody>
           </table>
@@ -61,7 +61,7 @@ const pad = (n) => (wide.value ? String(n).padStart(3, "0") : n);
                 background: `rgba(212, 32, 42, ${0.08 + 0.72 * ratio(it.draws_since)})`,
                 color: ratio(it.draws_since) > 0.55 ? '#fff' : 'inherit',
               }"
-              :title="`Lần cuối: ${it.last_date ?? '—'} (kỳ ${it.last_id ?? '—'})`"
+              :title="`Lần cuối: ${fmtDate(it.last_date)} (kỳ ${it.last_id ?? '—'})`"
             >
               <div class="n">{{ it.number }}</div>
               <div class="d" style="color: inherit; opacity: 0.85">{{ it.draws_since ?? "—" }} kỳ</div>

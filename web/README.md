@@ -28,6 +28,36 @@ Interactive docs: http://localhost:8000/api/docs
 
 `{p}`: `power_655`, `power_645`, `power_535`, `keno`, `bingo18`, `3d`, `3d_pro`.
 
+## Suggestion history database
+
+The suggestion history (and the per-method win statistics) is stored by the API in a database, so it is
+shared by every browser and by the local and Vercel web:
+
+| Where | Database |
+|---|---|
+| `DATABASE_URL` or `POSTGRES_URL` set (environment or the repo's `.env`) | Postgres |
+| local server without it | SQLite file `.data/history.sqlite3` |
+| Vercel without it | none: the web keeps the history in the browser, as before |
+
+Set up on Vercel: project → **Storage** → **Create Database** → **Neon (Postgres)** → connect it to the project
+(this adds `DATABASE_URL`), then redeploy. To make the local server use the same database, put that
+`DATABASE_URL=...` line in `.env` at the repo root (git-ignored). The table is created on first use.
+
+Optional `HISTORY_WRITE_KEY` (Vercel env / `.env`): adding or deleting history then needs this key; the web asks
+for it once and keeps it in the browser. Reading stays open.
+
+On first load the web moves the history kept in the browser (older versions) into the database.
+"Xuất CSV & làm mới" only marks entries as exported: they leave the list but still count in the statistics;
+"Xoá" deletes for good.
+
+| Endpoint | Content |
+|---|---|
+| `GET /api/history?product` | entries, newest first (`exported_at` set once exported) |
+| `POST /api/history` | save entries (JSON list; existing ids are skipped) |
+| `POST /api/history/exported` | `{"ids": [...]}`: mark as exported |
+| `POST /api/history/delete` | `{"ids": [...]}`: delete |
+| `DELETE /api/history?product` | delete all (of one product) |
+
 ## Daily crawl
 
 `bin/crawl_daily.ps1` crawls every product, backfills Keno/Bingo18 gaps, and writes `logs/crawl_<date>.log`

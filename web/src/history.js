@@ -1,10 +1,13 @@
-// Suggestion history kept in the browser (localStorage), so it works the same locally and on Vercel.
+// Suggestion history: stored in the server's database (shared by every browser and by the local + Vercel
+// web), or in this browser's localStorage when the server has no database.
+// Exporting to CSV only marks entries (`exported_at`): they leave the list but still count in the statistics.
 import { ref, watch } from "vue";
 
 const KEY = "vietlott.suggestions.v1";
-const MAX_ENTRIES = 300;
+const KEY_WRITE = "vietlott.history.key";
+const MAX_LOCAL = 300;
 
-function read() {
+function readLocal() {
   try {
     return JSON.parse(localStorage.getItem(KEY) || "[]");
   } catch {
@@ -12,8 +15,80 @@ function read() {
   }
 }
 
-export const history = ref(read());
-watch(history, (v) => localStorage.setItem(KEY, JSON.stringify(v)), { deep: true });
+export const history = ref([]); // every entry, newest first, exported ones included
+export const storage = ref("loading"); // loading | server | local
+export const storageNote = ref("");
+export const syncError = ref("");
+
+watch(
+  history,
+  (v) => {
+    if (storage.value === "local") localStorage.setItem(KEY, JSON.stringify(v.slice(0, MAX_LOCAL)));
+  },
+  { deep: true },
+);
+
+async function call(method, path, body, retry = true) {
+  const headers = { "Content-Type": "application/json" };
+  const key = localStorage.getItem(KEY_WRITE);
+  if (key) headers["X-History-Key"] = key;
+  const res = await fetch(`/api/history${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (res.status === 401 && retry) {
+    const typed = prompt("Nhập mã ghi lịch sử (HISTORY_WRITE_KEY) để lưu thay đổi:");
+    if (typed) {
+      localStorage.setItem(KEY_WRITE, typed.trim());
+      return call(method, path, body, false);
+    }
+  }
+  if (!res.ok) {
+    let detail = await res.text();
+    try {
+      detail = JSON.parse(detail).detail ?? detail;
+    } catch {
+      /* not JSON */
+    }
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+// a write to the server: keep the screen as it is and show the error if it fails
+async function write(method, path, body) {
+  if (storage.value !== "server") return;
+  try {
+    syncError.value = "";
+    await call(method, path, body);
+  } catch (e) {
+    syncError.value = `Không lưu được lên database: ${e.message}`;
+    await loadHistory(); // show what the database really holds
+  }
+}
+
+/** Load the history; on first use moves the entries kept in this browser into the database. */
+export async function loadHistory() {
+  try {
+    const res = await call("GET", "");
+    storage.value = "server";
+    storageNote.value = res.backend === "postgres" ? "database Postgres" : "database SQLite trên máy chủ";
+    const local = readLocal();
+    if (local.length) {
+      await call("POST", "", local);
+      localStorage.removeItem(KEY);
+      history.value = (await call("GET", "")).entries;
+      return;
+    }
+    history.value = res.entries;
+  } catch (e) {
+    if (e.status !== 503) syncError.value = `Không đọc được database: ${e.message}`;
+    if (storage.value === "server") return; // keep what is on screen
+    storage.value = "local";
+    storageNote.value = "trình duyệt này";
+    history.value = readLocal();
+  }
+}
+loadHistory();
 
 export function saveSuggestion(res, productLabel) {
   const entry = {
@@ -31,22 +106,34 @@ export function saveSuggestion(res, productLabel) {
     after_id_num: res.after_id_num,
     after_date: res.after_date,
     tickets: res.tickets.map((t) => ({ numbers: t.numbers.map((x) => x.n), special: t.special ?? null })),
+    exported_at: null,
   };
-  history.value = [entry, ...history.value].slice(0, MAX_ENTRIES);
+  history.value = [entry, ...history.value];
+  write("POST", "", [entry]);
   return entry;
 }
 
 export function removeEntry(id) {
-  history.value = history.value.filter((e) => e.id !== id);
+  removeEntries([id]);
 }
 
 export function removeEntries(ids) {
   const drop = new Set(ids);
   history.value = history.value.filter((e) => !drop.has(e.id));
+  write("POST", "/delete", { ids });
+}
+
+/** Exported entries leave the list but stay in the statistics. */
+export function markExported(ids) {
+  const set = new Set(ids);
+  const now = new Date().toISOString();
+  history.value = history.value.map((e) => (set.has(e.id) && !e.exported_at ? { ...e, exported_at: now } : e));
+  write("POST", "/exported", { ids });
 }
 
 export function clearHistory(product) {
   history.value = product ? history.value.filter((e) => e.product !== product) : [];
+  write("DELETE", product ? `?product=${encodeURIComponent(product)}` : "");
 }
 
 // ---- comparison with the real draw ----

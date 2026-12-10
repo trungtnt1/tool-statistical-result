@@ -1,7 +1,21 @@
 <script setup>
 import { computed, ref, watch } from "vue";
-import { api, fmtInt } from "../api";
-import { clearHistory, compareTicket, downloadCsv, fmtTicket, history, removeEntries, removeEntry, stamp } from "../history";
+import { api, fmtDate, fmtDateTimeShort, fmtInt } from "../api";
+import LineChart from "./LineChart.vue";
+import {
+  clearHistory,
+  compareTicket,
+  downloadCsv,
+  fmtTicket,
+  history,
+  loadHistory,
+  markExported,
+  removeEntry,
+  stamp,
+  storage,
+  storageNote,
+  syncError,
+} from "../history";
 
 const props = defineProps({ product: String, products: Array, version: Number });
 
@@ -22,9 +36,14 @@ async function loadDraws() {
   loading.value = true;
   try {
     const out = {};
+    // the API answers at most 200 ids per call
     await Promise.all(
       Object.entries(byProduct).map(async ([p, ids]) => {
-        out[p] = await api.nextDraws(p, [...ids].join(","));
+        const list = [...ids];
+        out[p] = {};
+        for (let i = 0; i < list.length; i += 200) {
+          Object.assign(out[p], await api.nextDraws(p, list.slice(i, i + 200).join(",")));
+        }
       }),
     );
     draws.value = out;
@@ -48,6 +67,9 @@ const rows = computed(() =>
     return { e, draw, tickets, best };
   }),
 );
+// entries exported to CSV leave the list but stay in every statistic below
+const listRows = computed(() => rows.value.filter((r) => !r.e.exported_at));
+const exportedCount = computed(() => rows.value.length - listRows.value.length);
 
 const universe = (p) => {
   const m = props.products.find((x) => x.key === p);
@@ -68,16 +90,117 @@ const summary = computed(() => {
       expected += (t.numbers.length * (drawnCount[r.e.product] ?? 0)) / universe(r.e.product);
     }
   }
-  return { n, avg: n ? hits / n : 0, expected: n ? expected / n : 0, pending: rows.value.filter((r) => !r.draw).length };
+  return { n, avg: n ? hits / n : 0, expected: n ? expected / n : 0, pending: listRows.value.filter((r) => !r.draw).length };
 });
 
-function fmtTime(iso) {
-  return new Date(iso).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short" });
+const fmtTime = fmtDateTimeShort;
+
+// ---- "trúng": a ticket counts as a win only with at least 3 matching numbers ----
+// (Max 3D / 3D Pro tickets hold a single number, so any matched prize counts.)
+const WIN_HITS = 3;
+const winNeed = (p) => (is3d(p) ? 1 : WIN_HITS);
+const isWin = (p, cmp) => !!cmp && cmp.hits >= winNeed(p);
+
+function logChoose(n, k) {
+  let s = 0;
+  for (let i = 1; i <= k; i++) s += Math.log(n - k + i) - Math.log(i);
+  return s;
 }
+/** Chance that a random ticket of `size` numbers wins (hypergeometric P(hits >= need)). */
+function randomWinChance(p, size) {
+  const N = universe(p);
+  const K = drawnCount[p] ?? 0;
+  const need = winNeed(p);
+  if (!K || size <= 0 || N < size) return 0;
+  let prob = 0;
+  for (let k = need; k <= Math.min(size, K); k++) {
+    if (size - k > N - K) continue;
+    prob += Math.exp(logChoose(K, k) + logChoose(N - K, size - k) - logChoose(N, size));
+  }
+  return prob;
+}
+
+const methodColors = { random: "#687082", hot: "#d4202a", cold: "#2563eb", balanced: "#15803d" };
+const methodOrder = ["random", "hot", "cold", "balanced"];
+
+// compared suggestions, oldest first: every new comparison moves the running win rate
+const timeline = computed(() =>
+  rows.value.filter((r) => r.draw).sort((a, b) => a.e.created_at.localeCompare(b.e.created_at)),
+);
+
+const byMethod = computed(() => {
+  const m = {};
+  for (const r of timeline.value) {
+    const s = (m[r.e.method] ||= {
+      method: r.e.method,
+      label: r.e.method_label,
+      draws: 0,
+      winDraws: 0,
+      tickets: 0,
+      winTickets: 0,
+      best: 0,
+      expected: 0,
+    });
+    s.draws += 1;
+    let won = false;
+    for (const t of r.tickets) {
+      s.tickets += 1;
+      s.expected += randomWinChance(r.e.product, t.numbers.length);
+      s.best = Math.max(s.best, t.cmp.hits);
+      if (isWin(r.e.product, t.cmp)) {
+        s.winTickets += 1;
+        won = true;
+      }
+    }
+    if (won) s.winDraws += 1;
+  }
+  return methodOrder
+    .filter((k) => m[k])
+    .concat(Object.keys(m).filter((k) => !methodOrder.includes(k)))
+    .map((k) => ({ ...m[k], rate: (100 * m[k].winTickets) / m[k].tickets, expectedRate: (100 * m[k].expected) / m[k].tickets }));
+});
+
+const chart = computed(() => {
+  const steps = timeline.value.map((r, i) => `#${i + 1} · ${fmtDate(r.draw.date)}`);
+  const acc = {};
+  const total = { tickets: 0, wins: 0 };
+  const series = {};
+  const all = { key: "all", label: "Tất cả phương án", color: "#1d2330", points: [] };
+  let expected = 0;
+  timeline.value.forEach((r, i) => {
+    const a = (acc[r.e.method] ||= { tickets: 0, wins: 0 });
+    const wins = r.tickets.filter((t) => isWin(r.e.product, t.cmp)).length;
+    a.tickets += r.tickets.length;
+    a.wins += wins;
+    total.tickets += r.tickets.length;
+    total.wins += wins;
+    for (const t of r.tickets) expected += randomWinChance(r.e.product, t.numbers.length);
+    const s = (series[r.e.method] ||= {
+      key: r.e.method,
+      label: r.e.method_label,
+      color: methodColors[r.e.method] ?? "#b45309",
+      points: [],
+    });
+    // carry every method's latest rate forward so the lines stay continuous
+    for (const [k, ser] of Object.entries(series)) {
+      const v = acc[k];
+      ser.points[i] = v ? { y: (100 * v.wins) / v.tickets, label: `${v.wins}/${v.tickets} vé` } : null;
+    }
+    s.points[i].label = `${a.wins}/${a.tickets} vé · kỳ này trúng ${wins}`;
+    all.points[i] = { y: (100 * total.wins) / total.tickets, label: `${total.wins}/${total.tickets} vé` };
+  });
+  const list = methodOrder.filter((k) => series[k]).map((k) => series[k]);
+  for (const k of Object.keys(series)) if (!methodOrder.includes(k)) list.push(series[k]);
+  if (list.length > 1) list.push(all);
+  // random-chance reference only makes sense for a single product
+  const products = new Set(timeline.value.map((r) => r.e.product));
+  const reference = products.size === 1 && total.tickets ? (100 * expected) / total.tickets : null;
+  return { steps, series: list, reference };
+});
 
 function exportHistory() {
   const out = [];
-  for (const r of rows.value) {
+  for (const r of listRows.value) {
     r.tickets.forEach((t, i) => {
       out.push([
         fmtTime(r.e.created_at),
@@ -88,7 +211,7 @@ function exportHistory() {
         fmtTicket(r.e.product, t),
         t.special ?? "",
         r.draw?.id ?? "chưa có",
-        r.draw?.date ?? "",
+        r.draw ? fmtDate(r.draw.date) : "",
         r.draw ? (is3d(r.e.product) ? Object.values(r.draw.result).flat().join(" ") : r.draw.result.join(" ")) : "",
         t.cmp ? t.cmp.matched.map((n) => pad(r.e.product, n)).join(" ") : "",
         t.cmp ? t.cmp.hits : "",
@@ -101,15 +224,20 @@ function exportHistory() {
     ["Thời gian gợi ý", "Sản phẩm", "Cách chọn", "Sau kỳ", "Vé", "Dãy số", "Số đặc biệt", "Kỳ kết quả", "Ngày quay", "Kết quả", "Số trùng", "Số lượng trùng", "Ghi chú"],
     out,
   );
-  // the CSV is now the record: reset the exported part of the browser storage
-  const count = rows.value.length;
-  removeEntries(rows.value.map((r) => r.e.id));
-  exportNote.value = `Đã xuất ${count} lần gợi ý ra CSV và xoá khỏi trình duyệt.`;
+  // the exported entries leave the list; they are kept (marked) so the statistics below stay complete
+  const count = listRows.value.length;
+  markExported(listRows.value.map((r) => r.e.id));
+  exportNote.value = `Đã xuất ${count} lần gợi ý ra CSV và dọn khỏi danh sách. Số liệu thống kê vẫn được giữ.`;
+}
+
+async function refreshAll() {
+  await loadHistory();
+  await loadDraws();
 }
 
 function clearAll() {
   const what = scope.value === "all" ? "toàn bộ lịch sử gợi ý" : `lịch sử gợi ý của sản phẩm này`;
-  if (confirm(`Xoá ${what}? Không thể hoàn tác.`)) clearHistory(scope.value === "all" ? null : props.product);
+  if (confirm(`Xoá ${what}, kể cả các lần đã xuất CSV (số liệu thống kê cũng mất)? Không thể hoàn tác.`)) clearHistory(scope.value === "all" ? null : props.product);
 }
 </script>
 
@@ -122,15 +250,18 @@ function clearAll() {
         <button :class="{ on: scope === 'current' }" @click="scope = 'current'">Sản phẩm này</button>
         <button :class="{ on: scope === 'all' }" @click="scope = 'all'">Tất cả</button>
       </span>
-      <button class="tool" :disabled="!rows.length" @click="exportHistory" title="Tải file CSV rồi xoá các lần gợi ý đã xuất khỏi trình duyệt">⬇ Xuất CSV &amp; làm mới</button>
-      <button class="tool" :disabled="!rows.length" @click="loadDraws">↻ Cập nhật</button>
+      <button class="tool" :disabled="!listRows.length" @click="exportHistory" title="Tải file CSV rồi dọn các lần gợi ý đã xuất khỏi danh sách (vẫn giữ trong thống kê)">⬇ Xuất CSV &amp; làm mới</button>
+      <button class="tool" @click="refreshAll">↻ Cập nhật</button>
       <button class="tool danger" :disabled="!rows.length" @click="clearAll">Xoá</button>
     </h2>
     <p class="small muted">
-      Mỗi lần quay gợi ý được lưu trên trình duyệt này và so sánh với kỳ quay ngay sau thời điểm gợi ý.
-      Lịch sử không đồng bộ giữa các máy/trình duyệt. "Xuất CSV &amp; làm mới" tải file CSV rồi xoá các lần gợi ý
-      đã xuất (theo phạm vi đang xem) khỏi trình duyệt.
+      Mỗi lần quay gợi ý được lưu vào <b>{{ storageNote || "…" }}</b> và so sánh với kỳ quay ngay sau thời điểm gợi ý.
+      <template v-if="storage === 'server'">Lịch sử dùng chung cho mọi máy/trình duyệt mở web này.</template>
+      <template v-else-if="storage === 'local'">Máy chủ chưa có database nên lịch sử chỉ nằm trên trình duyệt này.</template>
+      "Xuất CSV &amp; làm mới" tải file CSV rồi dọn các lần gợi ý đã xuất (theo phạm vi đang xem) khỏi danh sách;
+      chúng vẫn được tính trong bảng và biểu đồ thống kê<template v-if="exportedCount"> (đang giữ {{ fmtInt(exportedCount) }} lần đã xuất)</template>.
     </p>
+    <p v-if="syncError" class="error">{{ syncError }}</p>
     <p v-if="exportNote" class="small export-note">{{ exportNote }}</p>
     <p v-if="error" class="error">{{ error }}</p>
 
@@ -141,21 +272,70 @@ function clearAll() {
       <div class="kpi"><div class="v">{{ fmtInt(summary.pending) }}</div><div class="l">lần gợi ý đang chờ kết quả</div></div>
     </div>
 
-    <p v-if="!rows.length" class="muted">Chưa có lần gợi ý nào. Bấm "Quay gợi ý" ở trên để bắt đầu.</p>
-    <div v-for="r in rows" :key="r.e.id" class="entry">
+    <template v-if="byMethod.length">
+      <h3>Phương án nào trúng bao nhiêu lần</h3>
+      <p class="small muted">
+        Một vé được tính là <b>trúng</b> khi trùng từ {{ WIN_HITS }} số trở lên với kết quả
+        (Max 3D / 3D Pro: trùng một giải bất kỳ). Một lần dự đoán tính là trúng nếu có ít nhất 1 vé trúng.
+      </p>
+      <table class="by-method">
+        <thead>
+          <tr>
+            <th>Phương án</th>
+            <th class="num">Lần dự đoán</th>
+            <th class="num">Lần trúng</th>
+            <th class="num">Vé</th>
+            <th class="num">Vé trúng</th>
+            <th class="num">Tỷ lệ vé trúng</th>
+            <th class="num">Ngẫu nhiên kỳ vọng</th>
+            <th class="num">Trùng nhiều nhất</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="m in byMethod" :key="m.method">
+            <td><span class="dot" :style="{ background: methodColors[m.method] ?? '#b45309' }" />{{ m.label }}</td>
+            <td class="num">{{ fmtInt(m.draws) }}</td>
+            <td class="num"><b :class="{ 'hit-text': m.winDraws }">{{ fmtInt(m.winDraws) }}</b></td>
+            <td class="num">{{ fmtInt(m.tickets) }}</td>
+            <td class="num"><b :class="{ 'hit-text': m.winTickets }">{{ fmtInt(m.winTickets) }}</b></td>
+            <td class="num"><b>{{ m.rate.toFixed(1) }}%</b></td>
+            <td class="num muted">{{ m.expectedRate.toFixed(1) }}%</td>
+            <td class="num">{{ m.best }} số</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Tỷ lệ vé trúng cộng dồn sau mỗi lần so sánh</h3>
+      <p class="small muted">
+        Mỗi điểm là một lần gợi ý đã có kết quả (cũ → mới); tỷ lệ = số vé trúng (≥ {{ WIN_HITS }} số) / tổng số vé tính đến lần đó,
+        nên mỗi lần có vé trúng đường sẽ nhích lên, không trúng thì giảm dần.
+      </p>
+      <LineChart
+        :series="chart.series"
+        :steps="chart.steps"
+        :reference="chart.reference"
+        :reference-label="chart.reference !== null ? `Ngẫu nhiên ${chart.reference.toFixed(1)}%` : ''"
+      />
+    </template>
+
+    <p v-if="!listRows.length" class="muted">
+      <template v-if="rows.length">Không còn lần gợi ý nào chưa xuất. Bấm "Quay gợi ý" ở trên để thêm.</template>
+      <template v-else>Chưa có lần gợi ý nào. Bấm "Quay gợi ý" ở trên để bắt đầu.</template>
+    </p>
+    <div v-for="r in listRows" :key="r.e.id" class="entry">
       <div class="entry-head">
         <b>{{ fmtTime(r.e.created_at) }}</b>
         <span class="tag">{{ r.e.product_label }}</span>
         <span class="tag">{{ r.e.method_label }}</span>
         <span v-if="r.draw" class="small">
-          Kỳ <b>{{ r.draw.id }}</b> ({{ r.draw.date }}):
+          Kỳ <b>{{ r.draw.id }}</b> ({{ fmtDate(r.draw.date) }}):
           <template v-if="!is3d(r.e.product)">
             <span v-for="(n, i) in r.draw.result" :key="i" class="ball mini-ball" :class="{ bonus: (r.e.product === 'power_655' && i === 6) || (r.e.product === 'power_535' && i === 5) }">{{ n }}</span>
           </template>
           <template v-else>Giải ĐB {{ (r.draw.result['Giải Đặc biệt'] || []).join(", ") }}</template>
         </span>
         <span v-else class="tag warn">Chờ kết quả kỳ sau {{ r.e.after_id }}</span>
-        <span v-if="r.draw" class="tag" :class="r.best > 0 ? 'ok' : ''">Tốt nhất: trùng {{ r.best }}</span>
+        <span v-if="r.draw" class="tag" :class="r.best >= winNeed(r.e.product) ? 'ok' : ''">Tốt nhất: trùng {{ r.best }}<template v-if="r.best >= winNeed(r.e.product)"> · trúng</template></span>
         <span class="spacer" />
         <button class="x" title="Xoá lần gợi ý này" @click="removeEntry(r.e.id)">✕</button>
       </div>
@@ -169,8 +349,8 @@ function clearAll() {
             :class="{ hit: t.cmp && t.cmp.matched.includes(n), miss: t.cmp && !t.cmp.matched.includes(n), wide: is3d(r.e.product) }"
           >{{ pad(r.e.product, n) }}</span>
           <span v-if="t.special !== null" class="ball mini-ball bonus">{{ t.special }}</span>
-          <span v-if="t.cmp" class="small" :class="t.cmp.hits ? 'hit-text' : 'muted'">
-            {{ is3d(r.e.product) ? (t.cmp.hits ? `trúng ${t.cmp.note}` : "không trùng") : `trùng ${t.cmp.hits}/${t.numbers.length}` }}
+          <span v-if="t.cmp" class="small" :class="isWin(r.e.product, t.cmp) ? 'hit-text' : t.cmp.hits ? '' : 'muted'">
+            {{ is3d(r.e.product) ? (t.cmp.hits ? `trúng ${t.cmp.note}` : "không trùng") : `trùng ${t.cmp.hits}/${t.numbers.length}${isWin(r.e.product, t.cmp) ? " · trúng" : ""}` }}
             <template v-if="t.cmp.note && !is3d(r.e.product)"> · {{ t.cmp.note }}</template>
           </span>
         </div>
@@ -194,6 +374,9 @@ function clearAll() {
 .mini-ball.hit { background: #16a34a; color: #fff; }
 .mini-ball.miss { background: #f1f2f5; color: #687082; }
 .hit-text { color: #15803d; font-weight: 600; margin-left: 6px; }
+.by-method { margin-bottom: 8px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+h3 { font-size: 14px; margin: 16px 0 4px; }
 .export-note { color: #15803d; }
 .x { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 14px; }
 </style>

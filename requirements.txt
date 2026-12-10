@@ -50,6 +50,10 @@ polars==1.34.0
     # via vietlott-data (pyproject.toml)
 polars-runtime-32==1.34.0
     # via polars
+psycopg==3.3.10
+    # via vietlott-data (pyproject.toml)
+psycopg-binary==3.3.10 ; implementation_name != 'pypy'
+    # via psycopg
 pyarrow==21.0.0
     # via vietlott-data (pyproject.toml)
 pydantic==2.14.4
@@ -75,6 +79,7 @@ typing-extensions==4.16.0
     #   cattrs
     #   fastapi
     #   opentelemetry-api
+    #   psycopg
     #   pydantic
     #   pydantic-core
     #   starlette
@@ -84,7 +89,9 @@ typing-inspection==0.4.5
     #   fastapi
     #   pydantic
 tzdata==2025.2
-    # via pendulum
+    # via
+    #   pendulum
+    #   psycopg
 urllib3==2.5.0
     # via requests
 uvicorn==0.56.0
