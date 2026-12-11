@@ -137,6 +137,12 @@ def test_only_winning_power_suggestions_are_stored(monkeypatch: pytest.MonkeyPat
     assert r["detail"] == [{"ticket": 2, "numbers": [1, 2, 3, 4, 5, 6], "matched": [1, 2, 3], "hits": 3, "bonus": True}]
     assert history.sync_results() == 0  # stored once
 
+    # a row stored by the first version (all tickets in detail) is replaced by the winning tickets only
+    with history._connect() as (conn, ph):
+        conn.execute(f"UPDATE suggestion_result SET detail = {ph}", ('[{"numbers": [1, 9]}]',))
+    assert history.sync_results() == 1
+    assert [t["ticket"] for t in history.list_results()[0]["detail"]] == [2]
+
     api.post_history_delete(api.HistoryIds(ids=["e1"]), None)
     assert api.get_history_results()["results"] == []
     print("only wins stored")

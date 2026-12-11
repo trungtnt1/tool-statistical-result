@@ -267,7 +267,8 @@ def sync_results() -> int:
 
     Suggestions that did not win are not stored (they are checked again until they are deleted)."""
     with _connect() as (conn, ph):
-        conn.execute("DELETE FROM suggestion_result WHERE is_win = 0")  # rows stored by the first version
+        # rows stored by the first version (misses, or every ticket in `detail`): stored again below
+        conn.execute("""DELETE FROM suggestion_result WHERE is_win = 0 OR detail NOT LIKE '%"ticket"%'""")
         pending = conn.execute(
             "SELECT h.data FROM suggestion_history h LEFT JOIN suggestion_result r ON r.suggestion_id = h.id "
             f"WHERE r.suggestion_id IS NULL AND h.product IN ({_in(ph, len(RESULT_PRODUCTS))})",
