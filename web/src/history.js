@@ -1,11 +1,25 @@
 // Suggestion history: stored in the server's database (shared by every browser and by the local + Vercel
 // web), or in this browser's localStorage when the server has no database.
 // Exporting to CSV only downloads a file: nothing is removed from the history.
+// Suggestions are kept KEEP_DAYS days (Vietnam dates, today included); winning Power 6/55 / Mega 6/45
+// suggestions stay for good in the server's suggestion_result table (`savedWins`).
 import { ref, watch } from "vue";
 
 const KEY = "vietlott.suggestions.v1";
 const KEY_WRITE = "vietlott.history.key";
 const MAX_LOCAL = 300;
+export const KEEP_DAYS = 7;
+
+/** Suggestions created before this ISO time are dropped: the start (Vietnam time) of the oldest kept day. */
+export function keepCutoff(now = Date.now()) {
+  const vn = new Date(now + 7 * 3600 * 1000);
+  const start = Date.UTC(vn.getUTCFullYear(), vn.getUTCMonth(), vn.getUTCDate() - (KEEP_DAYS - 1)) - 7 * 3600 * 1000;
+  return new Date(start).toISOString();
+}
+const recent = (list) => {
+  const cut = keepCutoff();
+  return list.filter((e) => e.created_at >= cut);
+};
 
 function readLocal() {
   try {
@@ -19,6 +33,7 @@ export const history = ref([]); // every entry, newest first
 export const storage = ref("loading"); // loading | server | local
 export const storageNote = ref("");
 export const syncError = ref("");
+export const savedWins = ref([]); // winning 6/55 / 6/45 suggestions stored in the database
 
 watch(
   history,
@@ -77,15 +92,20 @@ export async function loadHistory() {
       await call("POST", "", local);
       localStorage.removeItem(KEY);
       history.value = (await call("GET", "")).entries;
-      return;
+    } else {
+      history.value = res.entries;
     }
-    history.value = res.entries;
+    try {
+      savedWins.value = (await call("GET", "/results")).results;
+    } catch {
+      /* the list still works without the stored wins */
+    }
   } catch (e) {
     if (e.status !== 503) syncError.value = `Không đọc được database: ${e.message}`;
     if (storage.value === "server") return; // keep what is on screen
     storage.value = "local";
     storageNote.value = "trình duyệt này";
-    history.value = readLocal();
+    history.value = recent(readLocal());
   }
 }
 loadHistory();

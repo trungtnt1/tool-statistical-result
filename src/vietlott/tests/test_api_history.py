@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ def empty_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(history, "repo_root", tmp_path)  # no .env
     monkeypatch.setattr(history, "sqlite_path", tmp_path / "history.sqlite3")
     monkeypatch.setattr(history, "_next_draws", lambda product, after: {})  # no draw known yet
+    monkeypatch.setattr(history, "KEEP_DAYS", 100_000)  # the fixed test dates are never purged
 
 
 def entry(i: int, product: str = "power_655") -> dict:
@@ -99,8 +101,9 @@ def test_database_url_is_read_from_dotenv(tmp_path: Path) -> None:
     assert history.backend() == "postgres"
 
 
-def test_results_stored_for_power_products_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Once the draw is known, 6/55 and 6/45 outcomes are stored; other products and pending draws are not."""
+def test_only_winning_power_suggestions_are_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once the draw is known, 6/55 and 6/45 suggestions with a ticket matching >= 3 numbers are stored,
+    with only their winning tickets; misses, pending draws and other products are not."""
     draws = {
         1401: {
             "id": "01402",
@@ -108,40 +111,54 @@ def test_results_stored_for_power_products_only(monkeypatch: pytest.MonkeyPatch)
             "numbers": [1, 2, 3, 40, 41, 42],
             "result": [1, 2, 3, 40, 41, 42, 6],
         },
+        1402: {
+            "id": "01403",
+            "date": "2026-12-05",
+            "numbers": [7, 8, 9, 10, 11, 12],
+            "result": [7, 8, 9, 10, 11, 12, 13],
+        },
     }
     monkeypatch.setattr(history, "_next_draws", lambda product, after: {a: draws.get(a) for a in after})
-    e1, e2, e3 = entry(1), entry(2), entry(3, "keno")
-    e1["tickets"].append({"numbers": [1, 9, 10, 11, 12, 13], "special": None})
+    e1, e2, e3, e4 = entry(1), entry(2), entry(3, "keno"), entry(4)
+    e1["tickets"].insert(0, {"numbers": [1, 9, 10, 11, 12, 13], "special": None})  # 1 hit: not stored
     e3["after_id_num"] = 1401
-    api.post_history([e1, e2, e3], None)
+    api.post_history([e1, e2, e3, e4], None)  # e2 misses, e4 is not drawn yet
     results = api.get_history_results()["results"]
-    assert [r["suggestion_id"] for r in results] == ["e1"]  # e2 not drawn yet, keno not stored
+    assert [r["suggestion_id"] for r in results] == ["e1"]
     r = results[0]
-    assert (r["draw_id"], r["draw_date"], r["draw_numbers"], r["bonus"]) == (
+    assert (r["draw_id"], r["draw_date"], r["draw_numbers"], r["bonus"], r["method_label"]) == (
         "01402",
         "2026-12-03",
         "01 02 03 40 41 42",
         6,
+        "Tỷ lệ ra cao",
     )
     assert (r["tickets"], r["best_hits"], r["win_tickets"], r["is_win"]) == (2, 3, 1, True)
-    assert r["detail"][0] == {"numbers": [1, 2, 3, 4, 5, 6], "matched": [1, 2, 3], "hits": 3, "bonus": True}
-    assert api.get_history_results(wins_only=True)["results"][0]["suggestion_id"] == "e1"
+    assert r["detail"] == [{"ticket": 2, "numbers": [1, 2, 3, 4, 5, 6], "matched": [1, 2, 3], "hits": 3, "bonus": True}]
     assert history.sync_results() == 0  # stored once
 
-    draws[1402] = {
-        "id": "01403",
-        "date": "2026-12-05",
-        "numbers": [7, 8, 9, 10, 11, 12],
-        "result": [7, 8, 9, 10, 11, 12, 13],
-    }
-    api.get_history()  # opening the history stores newly known outcomes
-    results = {r["suggestion_id"]: r for r in api.get_history_results()["results"]}
-    assert set(results) == {"e1", "e2"} and not results["e2"]["is_win"] and results["e2"]["best_hits"] == 0
-    assert api.get_history_results(wins_only=True)["results"][0]["suggestion_id"] == "e1"
+    api.post_history_delete(api.HistoryIds(ids=["e1"]), None)
+    assert api.get_history_results()["results"] == []
+    print("only wins stored")
 
-    api.post_history_delete(api.HistoryIds(ids=["e2"]), None)
-    assert [r["suggestion_id"] for r in api.get_history_results()["results"]] == ["e1"]
-    print("results stored")
+
+def test_old_suggestions_are_purged_but_wins_stay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On 11/12 (Vietnam time) suggestions from 04/12 and before are deleted; their wins are kept."""
+    monkeypatch.setattr(history, "KEEP_DAYS", 7)
+    now = datetime(2026, 12, 11, 3, 0, tzinfo=UTC)  # 11/12 10:00 in Vietnam
+    assert history.cutoff(now) == "2026-12-04T17:00:00"  # 05/12 00:00 in Vietnam
+    draws = {
+        1401: {"id": "01402", "date": "2026-12-03", "numbers": [1, 2, 3, 4, 40, 41], "result": [1, 2, 3, 4, 40, 41, 6]}
+    }
+    monkeypatch.setattr(history, "_next_draws", lambda product, after: {a: draws.get(a) for a in after})
+    old = entry(1) | {"id": "old", "created_at": "2026-12-04T16:59:59.000Z"}  # 04/12 23:59 in Vietnam
+    kept = entry(2) | {"id": "kept", "created_at": "2026-12-04T17:00:00.000Z"}  # 05/12 00:00 in Vietnam
+    api.post_history([old, kept], None)
+    assert history.sync_results() == 1  # "old" won: stored before it is purged
+    assert history.purge_old(now) == 1
+    assert [e["id"] for e in history.list_entries()] == ["kept"]
+    assert [r["suggestion_id"] for r in history.list_results()] == ["old"]
+    print("purge ok")
 
 
 def test_outcome_with_real_draw() -> None:
@@ -152,3 +169,4 @@ def test_outcome_with_real_draw() -> None:
     e = entry(1) | {"tickets": [{"numbers": [4, 9, 24, 1, 2, 40], "special": None}]}
     row = history._outcome(e, draw)
     assert row[4:12] == ("00002", "2017-08-03", "04 09 24 25 27 45", 40, 1, 3, 1, 1)
+    assert '"matched": [4, 9, 24]' in row[12]

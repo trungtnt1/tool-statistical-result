@@ -181,17 +181,19 @@ def _check_write(key: str | None) -> None:
 
 @app.get("/api/history")
 def get_history(product: str | None = None) -> dict:
-    """Saved suggestions, newest first; `exported_at` is set on the ones already exported to CSV."""
+    """Saved suggestions of the last KEEP_DAYS days, newest first."""
     with _history_errors():
         _sync_results()
         return {**history.info(), "entries": history.list_entries(product)}
 
 
 def _sync_results() -> None:
-    """Store outcomes of Power 6/55 / Mega 6/45 suggestions whose draw is known; never fails the request."""
+    """Store winning Power 6/55 / Mega 6/45 suggestions, then delete old suggestions; never fails the request."""
     try:
         if added := history.sync_results():
-            logger.info(f"stored {added} suggestion result(s)")
+            logger.info(f"stored {added} winning suggestion(s)")
+        if purged := history.purge_old():
+            logger.info(f"deleted {purged} suggestion(s) older than {history.KEEP_DAYS} days")
     except history.Unavailable:
         raise
     except Exception:
@@ -200,7 +202,7 @@ def _sync_results() -> None:
 
 @app.get("/api/history/results")
 def get_history_results(product: str | None = None, wins_only: bool = False) -> dict:
-    """Stored outcomes (Power 6/55 and Mega 6/45 only): draw, date, numbers matched per ticket, win (>= 3)."""
+    """Stored wins (Power 6/55 and Mega 6/45 only): draw, date, method and the tickets that matched >= 3 numbers."""
     with _history_errors():
         _sync_results()
         return {"win_hits": history.WIN_HITS, "results": history.list_results(product, wins_only)}

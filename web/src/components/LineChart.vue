@@ -21,7 +21,9 @@ const scale = computed(() => {
   if (props.reference !== null) all.push(props.reference);
   const m = Math.max(1, ...all) * 1.1;
   const step = [1, 2, 5, 10, 20, 25].find((s) => m / s <= 5) ?? 50;
-  return { max: Math.ceil(m / step) * step, step };
+  // a percentage never goes above 100%
+  const max = Math.ceil(m / step) * step;
+  return { max: props.unit === "%" ? Math.min(max, 100) : max, step };
 });
 const maxY = computed(() => scale.value.max);
 const x = (i) => pad.l + (n.value === 1 ? (W - pad.l - pad.r) / 2 : (i / (n.value - 1)) * (W - pad.l - pad.r));

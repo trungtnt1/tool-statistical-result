@@ -52,22 +52,23 @@ On first load the web moves the history kept in the browser (older versions) int
 
 | Endpoint | Content |
 |---|---|
-| `GET /api/history?product` | entries, newest first (`exported_at` set once exported) |
+| `GET /api/history?product` | entries of the last 7 days, newest first |
 | `POST /api/history` | save entries (JSON list; existing ids are skipped) |
 | `POST /api/history/exported` | `{"ids": [...]}`: mark as exported |
 | `POST /api/history/delete` | `{"ids": [...]}`: delete |
 | `DELETE /api/history?product` | delete all (of one product) |
-| `GET /api/history/results?product&wins_only` | stored outcomes (Power 6/55, Mega 6/45) |
+| `GET /api/history/results?product` | stored wins (Power 6/55, Mega 6/45) |
 
-For Power 6/55 and Mega 6/45 the server also stores each suggestion's outcome in the table
-`suggestion_result` as soon as its draw is in `data/` (checked whenever the history is opened):
-`draw_id`, `draw_date`, `draw_numbers`, `bonus` (6/55), `tickets`, `best_hits`, `win_tickets`,
-`is_win` (1 when a ticket matched >= 3 numbers) and `detail` (JSON: matched numbers per ticket).
-Deleting a suggestion deletes its outcome.
+Suggestions are kept 7 days (Vietnam dates, today included: on 11/12 the 04/12 ones are deleted), checked
+whenever the history is opened. Before that, every Power 6/55 / Mega 6/45 suggestion that **won** (a ticket
+matching >= 3 numbers) is stored for good in the table `suggestion_result`: `draw_id`, `draw_date`,
+`draw_numbers`, `bonus` (6/55), `method_label`, `suggested_at`, `tickets`, `best_hits`, `win_tickets` and
+`detail` (JSON: the winning tickets with their matched numbers). Suggestions that did not win are not stored.
+Deleting a suggestion by hand also deletes its stored win.
 
 ```sql
 SELECT draw_date, draw_id, product, method_label, draw_numbers, best_hits, win_tickets, tickets
-FROM suggestion_result WHERE is_win = 1 ORDER BY draw_date DESC;
+FROM suggestion_result ORDER BY draw_date DESC;
 ```
 
 ## Daily crawl

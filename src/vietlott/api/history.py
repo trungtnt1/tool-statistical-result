@@ -7,8 +7,9 @@
 
 Exporting to CSV only marks entries as exported: they leave the list but still count in the statistics.
 
-For Power 6/55 and Mega 6/45 the outcome of each suggestion (which draw, its date, how many numbers each
-ticket matched, whether it won) is also stored, in `suggestion_result`, once that draw is in the data.
+Suggestions older than KEEP_DAYS days (Vietnam dates) are deleted. Before that, for Power 6/55 and Mega 6/45,
+every suggestion that won (a ticket matching >= 3 numbers) is stored for good in `suggestion_result`: the draw,
+its date and numbers, the method and the winning tickets.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta, timezone
 from collections.abc import Iterator
 from typing import Any
 
@@ -97,6 +98,8 @@ _ready: set[str] = set()
 
 RESULT_PRODUCTS = ("power_655", "power_645")
 WIN_HITS = 3  # a ticket counts as a win from 3 matching numbers
+KEEP_DAYS = 7  # suggestions are kept this many days (today included); wins stay in suggestion_result
+VN_TZ = timezone(timedelta(hours=7))
 
 
 @contextmanager
@@ -219,24 +222,28 @@ def _next_draws(product: str, after_ids: list[int]) -> dict[int, dict | None]:
 
 
 def _outcome(entry: dict, draw: dict) -> tuple:
-    """The suggestion_result row of one suggestion compared with the draw that followed it."""
+    """The suggestion_result row of one suggestion compared with the draw that followed it.
+
+    `detail` keeps only the winning tickets (`ticket` is their 1-based number in the suggestion)."""
     main = [int(n) for n in draw["numbers"]]
     bonus = int(draw["result"][6]) if entry["product"] == "power_655" and len(draw["result"]) > 6 else None
     drawn = set(main)
-    detail = []
-    for t in entry.get("tickets") or []:
+    tickets = []
+    for i, t in enumerate(entry.get("tickets") or [], start=1):
         numbers = [int(n) for n in t.get("numbers") or []]
         matched = [n for n in numbers if n in drawn]
-        detail.append(
+        tickets.append(
             {
+                "ticket": i,
                 "numbers": numbers,
                 "matched": matched,
                 "hits": len(matched),
                 "bonus": bonus is not None and bonus in numbers,
             }
         )
-    hits = [d["hits"] for d in detail]
-    wins = sum(h >= WIN_HITS for h in hits)
+    hits = [d["hits"] for d in tickets]
+    detail = [d for d in tickets if d["hits"] >= WIN_HITS]
+    wins = len(detail)
     return (
         str(entry["id"]),
         entry["product"],
@@ -246,7 +253,7 @@ def _outcome(entry: dict, draw: dict) -> tuple:
         str(draw["date"]),
         " ".join(f"{n:02d}" for n in main),
         bonus,
-        len(detail),
+        len(tickets),
         max(hits, default=0),
         wins,
         int(wins > 0),
@@ -256,8 +263,11 @@ def _outcome(entry: dict, draw: dict) -> tuple:
 
 
 def sync_results() -> int:
-    """Store the outcome of every Power 6/55 / Mega 6/45 suggestion whose draw is now known; returns rows added."""
+    """Store every Power 6/55 / Mega 6/45 suggestion that won, once its draw is known; returns rows added.
+
+    Suggestions that did not win are not stored (they are checked again until they are deleted)."""
     with _connect() as (conn, ph):
+        conn.execute("DELETE FROM suggestion_result WHERE is_win = 0")  # rows stored by the first version
         pending = conn.execute(
             "SELECT h.data FROM suggestion_history h LEFT JOIN suggestion_result r ON r.suggestion_id = h.id "
             f"WHERE r.suggestion_id IS NULL AND h.product IN ({_in(ph, len(RESULT_PRODUCTS))})",
@@ -271,7 +281,11 @@ def sync_results() -> int:
         rows = []
         for product, entries in by_product.items():
             draws = _next_draws(product, sorted({e["after_id_num"] for e in entries}))
-            rows += [_outcome(e, draws[e["after_id_num"]]) for e in entries if draws.get(e["after_id_num"])]
+            for e in entries:
+                if draw := draws.get(e["after_id_num"]):
+                    row = _outcome(e, draw)
+                    if row[11]:  # is_win
+                        rows.append(row)
         for row in rows:  # psycopg connections have no executemany
             conn.execute(
                 "INSERT INTO suggestion_result (suggestion_id, product, method_label, suggested_at, draw_id, draw_date, "
@@ -280,6 +294,21 @@ def sync_results() -> int:
                 row,
             )
         return len(rows)
+
+
+def cutoff(now: datetime | None = None) -> str:
+    """Suggestions created before this UTC time are deleted: the start (Vietnam time) of the oldest kept day.
+
+    With KEEP_DAYS = 7, on 11/12 the days 05/12 .. 11/12 are kept and 04/12 is deleted."""
+    today = (now or datetime.now(UTC)).astimezone(VN_TZ).date()
+    start = datetime.combine(today - timedelta(days=KEEP_DAYS - 1), time(), VN_TZ)
+    return start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def purge_old(now: datetime | None = None) -> int:
+    """Delete suggestions older than KEEP_DAYS days; their wins stay in suggestion_result."""
+    with _connect() as (conn, ph):
+        return conn.execute(f"DELETE FROM suggestion_history WHERE created_at < {ph}", (cutoff(now),)).rowcount
 
 
 def list_results(product: str | None = None, wins_only: bool = False) -> list[dict]:

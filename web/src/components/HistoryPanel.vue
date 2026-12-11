@@ -8,8 +8,10 @@ import {
   downloadCsv,
   fmtTicket,
   history,
+  KEEP_DAYS,
   loadHistory,
   removeEntry,
+  savedWins,
   stamp,
   storage,
   storageNote,
@@ -23,6 +25,7 @@ const draws = ref({}); // { product: { after_id_num: draw | null } }
 const error = ref("");
 const loading = ref(false);
 const showWins = ref(false);
+const toggled = ref({}); // day -> open, when changed by a click
 
 const entries = computed(() =>
   scope.value === "all" ? history.value : history.value.filter((e) => e.product === props.product),
@@ -194,17 +197,80 @@ const chart = computed(() => {
   return { steps, series: list, reference };
 });
 
-// every winning ticket (>= 3 numbers), latest draw first
+const isBonus = (p, i) => (p === "power_655" && i === 6) || (p === "power_535" && i === 5);
+const productLabel = (p) => props.products.find((x) => x.key === p)?.label ?? p;
+
+// every winning ticket (>= 3 numbers), latest draw first: the ones stored in the database
+// (Power 6/55 / Mega 6/45, kept after the suggestion is deleted) plus those still in the history
 const wins = computed(() => {
-  const out = [];
-  for (const r of [...timeline.value].reverse()) {
+  const out = new Map();
+  for (const w of savedWins.value) {
+    if (scope.value !== "all" && w.product !== props.product) continue;
+    const result = w.draw_numbers.split(" ").map(Number);
+    if (w.bonus !== null && w.bonus !== undefined) result.push(w.bonus);
+    for (const t of w.detail) {
+      out.set(`${w.suggestion_id}-${t.ticket}`, {
+        key: `${w.suggestion_id}-${t.ticket}`,
+        product: w.product,
+        productLabel: productLabel(w.product),
+        method: history.value.find((e) => e.method_label === w.method_label)?.method,
+        methodLabel: w.method_label,
+        created: w.suggested_at,
+        date: w.draw_date,
+        drawId: w.draw_id,
+        ticketNo: t.ticket,
+        numbers: t.numbers,
+        matched: t.matched,
+        result,
+        hits: t.hits,
+        note: t.bonus ? `trùng số bonus ${w.bonus}` : "",
+      });
+    }
+  }
+  for (const r of timeline.value) {
     r.tickets.forEach((t, i) => {
-      if (isWin(r.e.product, t.cmp)) out.push({ key: `${r.e.id}-${i}`, r, t, no: i + 1 });
+      const key = `${r.e.id}-${i + 1}`;
+      if (!isWin(r.e.product, t.cmp) || out.has(key)) return;
+      out.set(key, {
+        key,
+        product: r.e.product,
+        productLabel: r.e.product_label,
+        method: r.e.method,
+        methodLabel: r.e.method_label,
+        created: r.e.created_at,
+        date: r.draw.date,
+        drawId: r.draw.id,
+        ticketNo: i + 1,
+        numbers: t.numbers,
+        matched: t.cmp.matched,
+        result: is3d(r.e.product) ? null : r.draw.result,
+        hits: t.cmp.hits,
+        note: t.cmp.note,
+      });
     });
   }
-  return out;
+  return [...out.values()].sort((a, b) => b.date.localeCompare(a.date) || b.created.localeCompare(a.created));
 });
-const isBonus = (p, i) => (p === "power_655" && i === 6) || (p === "power_535" && i === 5);
+
+// the list, grouped by day (Vietnam date): today is open, older days are folded
+const todayLabel = () => fmtDate(new Date().toISOString());
+const days = computed(() => {
+  const today = todayLabel();
+  const groups = [];
+  for (const r of rows.value) {
+    const day = fmtDate(r.e.created_at);
+    let g = groups[groups.length - 1];
+    if (!g || g.day !== day) groups.push((g = { day, isToday: day === today, rows: [], pending: 0, best: null, winTickets: 0 }));
+    g.rows.push(r);
+    if (!r.draw) g.pending += 1;
+    else {
+      g.best = Math.max(g.best ?? 0, r.best);
+      g.winTickets += r.tickets.filter((t) => isWin(r.e.product, t.cmp)).length;
+    }
+  }
+  return groups.map((g) => ({ ...g, open: toggled.value[g.day] ?? g.isToday }));
+});
+const toggleDay = (d) => (toggled.value = { ...toggled.value, [d.day]: !d.open });
 
 function exportHistory() {
   const out = [];
@@ -262,7 +328,8 @@ function clearAll() {
       Mỗi lần quay gợi ý được lưu vào <b>{{ storageNote || "…" }}</b> và so sánh với kỳ quay ngay sau thời điểm gợi ý.
       <template v-if="storage === 'server'">Lịch sử dùng chung cho mọi máy/trình duyệt mở web này.</template>
       <template v-else-if="storage === 'local'">Máy chủ chưa có database nên lịch sử chỉ nằm trên trình duyệt này.</template>
-      "Xuất CSV" chỉ tải file về máy, không xoá gì khỏi lịch sử.
+      Gợi ý được giữ {{ KEEP_DAYS }} ngày gần nhất rồi tự xoá; vé gợi ý trúng (≥ {{ WIN_HITS }} số) của Power 6/55 và Mega 6/45
+      được lưu lại vĩnh viễn trong database. "Xuất CSV" chỉ tải file về máy.
     </p>
     <p v-if="syncError" class="error">{{ syncError }}</p>
     <p v-if="error" class="error">{{ error }}</p>
@@ -324,62 +391,80 @@ function clearAll() {
         :reference="chart.reference"
         :reference-label="chart.reference !== null ? `Ngẫu nhiên ${chart.reference.toFixed(1)}%` : ''"
       />
-
-      <div v-if="showWins && wins.length" class="wins">
-        <h3>Chi tiết các vé gợi ý trúng (≥ {{ WIN_HITS }} số)</h3>
-        <table>
-          <thead>
-            <tr>
-              <th>Ngày quay</th>
-              <th>Kỳ</th>
-              <th v-if="scope === 'all'">Sản phẩm</th>
-              <th>Mô hình dự đoán</th>
-              <th>Số gợi ý (xanh = trùng)</th>
-              <th>Kết quả kỳ quay</th>
-              <th class="num">Trùng</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="w in wins" :key="w.key">
-              <td>
-                <b>{{ fmtDate(w.r.draw.date) }}</b>
-                <div class="small muted">gợi ý {{ fmtTime(w.r.e.created_at) }}</div>
-              </td>
-              <td>{{ w.r.draw.id }}</td>
-              <td v-if="scope === 'all'">{{ w.r.e.product_label }}</td>
-              <td><span class="dot" :style="{ background: methodColors[w.r.e.method] ?? '#b45309' }" />{{ w.r.e.method_label }}</td>
-              <td class="ball-cell">
-                <span
-                  v-for="n in w.t.numbers"
-                  :key="n"
-                  class="ball mini-ball"
-                  :class="{ hit: w.t.cmp.matched.includes(n), miss: !w.t.cmp.matched.includes(n), wide: is3d(w.r.e.product) }"
-                >{{ pad(w.r.e.product, n) }}</span>
-                <div class="small muted">vé {{ w.no }}</div>
-              </td>
-              <td class="ball-cell">
-                <template v-if="!is3d(w.r.e.product)">
-                  <span
-                    v-for="(n, i) in w.r.draw.result"
-                    :key="i"
-                    class="ball mini-ball"
-                    :class="{ bonus: isBonus(w.r.e.product, i), hit: !isBonus(w.r.e.product, i) && w.t.cmp.matched.includes(n) }"
-                  >{{ n }}</span>
-                </template>
-                <template v-else>{{ w.t.cmp.note }}</template>
-              </td>
-              <td class="num">
-                <b class="hit-text">{{ is3d(w.r.e.product) ? "trúng" : `${w.t.cmp.hits}/${w.t.numbers.length}` }}</b>
-                <div v-if="w.t.cmp.note && !is3d(w.r.e.product)" class="small muted">{{ w.t.cmp.note }}</div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
     </template>
 
+    <h3 v-if="!byMethod.length && wins.length" class="chart-head">
+      Vé gợi ý đã trúng
+      <span class="spacer" />
+      <button class="tool" :class="{ on: showWins }" @click="showWins = !showWins">
+        {{ showWins ? "Ẩn chi tiết vé trúng" : `🏆 Xem chi tiết vé trúng (${wins.length})` }}
+      </button>
+    </h3>
+    <div v-if="showWins && wins.length" class="wins">
+      <h3>Chi tiết các vé gợi ý trúng (≥ {{ WIN_HITS }} số)</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Ngày quay</th>
+            <th>Kỳ</th>
+            <th v-if="scope === 'all'">Sản phẩm</th>
+            <th>Mô hình dự đoán</th>
+            <th>Số gợi ý (xanh = trùng)</th>
+            <th>Kết quả kỳ quay</th>
+            <th class="num">Trùng</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="w in wins" :key="w.key">
+            <td>
+              <b>{{ fmtDate(w.date) }}</b>
+              <div class="small muted">gợi ý {{ fmtTime(w.created) }}</div>
+            </td>
+            <td>{{ w.drawId }}</td>
+            <td v-if="scope === 'all'">{{ w.productLabel }}</td>
+            <td><span class="dot" :style="{ background: methodColors[w.method] ?? '#b45309' }" />{{ w.methodLabel }}</td>
+            <td class="ball-cell">
+              <span
+                v-for="n in w.numbers"
+                :key="n"
+                class="ball mini-ball"
+                :class="{ hit: w.matched.includes(n), miss: !w.matched.includes(n), wide: is3d(w.product) }"
+              >{{ pad(w.product, n) }}</span>
+              <div class="small muted">vé {{ w.ticketNo }}</div>
+            </td>
+            <td class="ball-cell">
+              <template v-if="w.result">
+                <span
+                  v-for="(n, i) in w.result"
+                  :key="i"
+                  class="ball mini-ball"
+                  :class="{ bonus: isBonus(w.product, i), hit: !isBonus(w.product, i) && w.matched.includes(n) }"
+                >{{ n }}</span>
+              </template>
+              <template v-else>{{ w.note }}</template>
+            </td>
+            <td class="num">
+              <b class="hit-text">{{ is3d(w.product) ? "trúng" : `${w.hits}/${w.numbers.length}` }}</b>
+              <div v-if="w.note && w.result" class="small muted">{{ w.note }}</div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
     <p v-if="!rows.length" class="muted">Chưa có lần gợi ý nào. Bấm "Quay gợi ý" ở trên để bắt đầu.</p>
-    <div v-for="r in rows" :key="r.e.id" class="entry">
+    <div v-for="d in days" :key="d.day" class="day">
+      <button class="day-head" @click="toggleDay(d)">
+        <span class="caret">{{ d.open ? "▾" : "▸" }}</span>
+        <b>{{ d.isToday ? `Hôm nay · ${d.day}` : d.day }}</b>
+        <span class="tag">{{ d.rows.length }} lần gợi ý</span>
+        <span v-if="d.pending" class="tag warn">{{ d.pending }} chờ kết quả</span>
+        <span v-if="d.best !== null" class="tag" :class="d.winTickets ? 'ok' : ''">
+          Tốt nhất: trùng {{ d.best }}<template v-if="d.winTickets"> · {{ d.winTickets }} vé trúng</template>
+        </span>
+      </button>
+      <template v-if="d.open">
+    <div v-for="r in d.rows" :key="r.e.id" class="entry">
       <div class="entry-head">
         <b>{{ fmtTime(r.e.created_at) }}</b>
         <span class="tag">{{ r.e.product_label }}</span>
@@ -413,6 +498,8 @@ function clearAll() {
         </div>
       </div>
     </div>
+      </template>
+    </div>
   </section>
 </template>
 
@@ -435,6 +522,11 @@ function clearAll() {
 .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; }
 h3 { font-size: 14px; margin: 16px 0 4px; }
 .chart-head { display: flex; align-items: center; gap: 8px; }
+.day { margin-top: 10px; }
+.day-head { display: flex; align-items: center; gap: 8px; width: 100%; font: inherit; font-size: 14px; text-align: left; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: #f7f8fa; cursor: pointer; }
+.day-head .tag { margin-right: 0; }
+.caret { width: 12px; color: var(--muted); }
+.ticket .small { white-space: nowrap; }
 .chart-head .spacer { flex: 1; }
 .tool.on { background: #eef6f0; border-color: #15803d; color: #15803d; }
 .wins { margin-top: 12px; overflow-x: auto; }
