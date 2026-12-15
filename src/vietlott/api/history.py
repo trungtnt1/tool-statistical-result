@@ -1,15 +1,14 @@
-"""Suggestion history stored in a database, shared by every browser and by the local + Vercel deployments.
+"""The app's database: accounts, each account's suggestion history, and results entered by hand.
 
 - `DATABASE_URL` (or `POSTGRES_URL`, as set by the Neon / Vercel Postgres integration) -> Postgres.
 - otherwise, when running locally -> SQLite file `.data/history.sqlite3` in the repo.
 - on Vercel without a database -> unavailable (its file system is read-only / temporary); the web
-  then keeps the history in the browser as before.
+  then keeps the history in the browser.
 
-Exporting to CSV only marks entries as exported: they leave the list but still count in the statistics.
-
-Suggestions older than KEEP_DAYS days (Vietnam dates) are deleted. Before that, for Power 6/55 and Mega 6/45,
-every suggestion that won (a ticket matching >= 3 numbers) is stored for good in `suggestion_result`: the draw,
-its date and numbers, the method and the winning tickets.
+Every suggestion belongs to an account (`user_id`). Suggestions older than KEEP_DAYS days (Vietnam dates)
+are deleted. Before that, for Power 6/55 and Mega 6/45, every suggestion that won (a ticket matching
+>= 3 numbers) is stored for good in `suggestion_result`: the draw, its date and numbers, the method and the
+winning tickets.
 """
 
 from __future__ import annotations
@@ -17,9 +16,9 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, time, timedelta, timezone
-from collections.abc import Iterator
 from typing import Any
 
 from vietlott.config.products import data_dir
@@ -60,40 +59,60 @@ def backend() -> str:
     return "none" if os.environ.get("VERCEL") else "sqlite"
 
 
-def write_key() -> str | None:
-    """When set, adding or deleting history needs this key (header X-History-Key)."""
-    return os.environ.get("HISTORY_WRITE_KEY") or _dotenv("HISTORY_WRITE_KEY")
-
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS suggestion_history (
-    id          TEXT PRIMARY KEY,
-    product     TEXT NOT NULL,
-    created_at  TEXT NOT NULL,
-    exported_at TEXT,
-    data        TEXT NOT NULL
-)
-"""
-_INDEX = "CREATE INDEX IF NOT EXISTS suggestion_history_product ON suggestion_history (product, created_at)"
-_RESULT_SCHEMA = """
-CREATE TABLE IF NOT EXISTS suggestion_result (
-    suggestion_id TEXT PRIMARY KEY,
-    product       TEXT NOT NULL,
-    method_label  TEXT,
-    suggested_at  TEXT NOT NULL,
-    draw_id       TEXT NOT NULL,
-    draw_date     TEXT NOT NULL,
-    draw_numbers  TEXT NOT NULL,
-    bonus         INTEGER,
-    tickets       INTEGER NOT NULL,
-    best_hits     INTEGER NOT NULL,
-    win_tickets   INTEGER NOT NULL,
-    is_win        INTEGER NOT NULL,
-    detail        TEXT NOT NULL,
-    checked_at    TEXT NOT NULL
-)
-"""
-_RESULT_INDEX = "CREATE INDEX IF NOT EXISTS suggestion_result_product ON suggestion_result (product, draw_date)"
+_TABLES = [
+    """CREATE TABLE IF NOT EXISTS suggestion_history (
+        id          TEXT PRIMARY KEY,
+        product     TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        exported_at TEXT,
+        data        TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS suggestion_result (
+        suggestion_id TEXT PRIMARY KEY,
+        product       TEXT NOT NULL,
+        method_label  TEXT,
+        suggested_at  TEXT NOT NULL,
+        draw_id       TEXT NOT NULL,
+        draw_date     TEXT NOT NULL,
+        draw_numbers  TEXT NOT NULL,
+        bonus         INTEGER,
+        tickets       INTEGER NOT NULL,
+        best_hits     INTEGER NOT NULL,
+        win_tickets   INTEGER NOT NULL,
+        is_win        INTEGER NOT NULL,
+        detail        TEXT NOT NULL,
+        checked_at    TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS app_user (
+        id            TEXT PRIMARY KEY,
+        username      TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at    TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS user_session (
+        token_hash TEXT PRIMARY KEY,
+        user_id    TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS manual_result (
+        product    TEXT NOT NULL,
+        draw_id    TEXT NOT NULL,
+        draw_date  TEXT NOT NULL,
+        result     TEXT NOT NULL,
+        user_id    TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (product, draw_id)
+    )""",
+]
+# columns added after a table was first created: (table, column, type)
+_COLUMNS = [("suggestion_history", "user_id", "TEXT"), ("suggestion_result", "user_id", "TEXT")]
+_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS suggestion_history_product ON suggestion_history (product, created_at)",
+    "CREATE INDEX IF NOT EXISTS suggestion_history_user ON suggestion_history (user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS suggestion_result_product ON suggestion_result (product, draw_date)",
+    "CREATE INDEX IF NOT EXISTS suggestion_result_user ON suggestion_result (user_id, draw_date)",
+]
 _ready: set[str] = set()
 
 RESULT_PRODUCTS = ("power_655", "power_645")
@@ -102,9 +121,27 @@ KEEP_DAYS = 7  # suggestions are kept this many days (today included); wins stay
 VN_TZ = timezone(timedelta(hours=7))
 
 
+def _columns(conn: Any, kind: str, table: str) -> set[str]:
+    if kind == "postgres":
+        rows = conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name = %s", (table,))
+        return {r[0] for r in rows.fetchall()}
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _setup(conn: Any, kind: str) -> None:
+    for sql in _TABLES:
+        conn.execute(sql)
+    for table, column, kind_of in _COLUMNS:
+        if column not in _columns(conn, kind, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind_of}")
+    for sql in _INDEXES:
+        conn.execute(sql)
+    conn.commit()
+
+
 @contextmanager
-def _connect() -> Iterator[tuple[Any, str]]:
-    """Yield (connection, placeholder) with the table created."""
+def connect() -> Iterator[tuple[Any, str]]:
+    """Yield (connection, placeholder) with every table created; commits on success."""
     kind = backend()
     if kind == "none":
         raise Unavailable("Chưa cấu hình database (DATABASE_URL) cho bản web này.")
@@ -120,11 +157,7 @@ def _connect() -> Iterator[tuple[Any, str]]:
     try:
         key = f"{kind}:{database_url() or sqlite_path}"
         if key not in _ready:
-            conn.execute(_SCHEMA)
-            conn.execute(_INDEX)
-            conn.execute(_RESULT_SCHEMA)
-            conn.execute(_RESULT_INDEX)
-            conn.commit()
+            _setup(conn, kind)
             _ready.add(key)
         yield conn, ph
         conn.commit()
@@ -135,84 +168,87 @@ def _connect() -> Iterator[tuple[Any, str]]:
         conn.close()
 
 
-def _row(row: tuple) -> dict:
-    entry = json.loads(row[0])
-    entry["exported_at"] = row[1]
-    return entry
-
-
-def list_entries(product: str | None = None) -> list[dict]:
-    """Newest first, exported ones included (flagged with `exported_at`)."""
-    with _connect() as (conn, ph):
-        sql = "SELECT data, exported_at FROM suggestion_history"
-        args: tuple = ()
-        if product:
-            sql += f" WHERE product = {ph}"
-            args = (product,)
-        sql += f" ORDER BY created_at DESC LIMIT {MAX_ENTRIES}"
-        return [_row(r) for r in conn.execute(sql, args).fetchall()]
-
-
-_REQUIRED = ("id", "product", "created_at", "tickets")
-
-
-def add_entries(entries: list[dict]) -> int:
-    """Insert entries; an id that already exists is left as it is (safe to re-upload)."""
-    rows = []
-    for e in entries:
-        missing = [k for k in _REQUIRED if not e.get(k)]
-        if missing:
-            raise ValueError(f"entry {e.get('id')!r} is missing {', '.join(missing)}")
-        body = {k: v for k, v in e.items() if k != "exported_at"}
-        rows.append((str(e["id"]), str(e["product"]), str(e["created_at"]), e.get("exported_at"), json.dumps(body)))
-    if not rows:
-        return 0
-    with _connect() as (conn, ph):
-        sql = (
-            "INSERT INTO suggestion_history (id, product, created_at, exported_at, data) "
-            f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}) ON CONFLICT (id) DO NOTHING"
-        )
-        before = _count(conn)
-        for r in rows:
-            conn.execute(sql, r)
-        return _count(conn) - before
-
-
-def _count(conn: Any) -> int:
-    return conn.execute("SELECT COUNT(*) FROM suggestion_history").fetchone()[0]
+_connect = connect  # older name
 
 
 def _in(ph: str, n: int) -> str:
     return ", ".join([ph] * n)
 
 
-def mark_exported(ids: list[str]) -> int:
-    if not ids:
-        return 0
-    now = datetime.now(UTC).isoformat()
-    with _connect() as (conn, ph):
-        cur = conn.execute(
-            f"UPDATE suggestion_history SET exported_at = {ph} WHERE exported_at IS NULL AND id IN ({_in(ph, len(ids))})",
-            (now, *ids),
-        )
-        return cur.rowcount
+# ---- one account's suggestions ----
 
 
-def delete_entries(ids: list[str]) -> int:
-    if not ids:
-        return 0
-    with _connect() as (conn, ph):
-        conn.execute(f"DELETE FROM suggestion_result WHERE suggestion_id IN ({_in(ph, len(ids))})", tuple(ids))
-        return conn.execute(f"DELETE FROM suggestion_history WHERE id IN ({_in(ph, len(ids))})", tuple(ids)).rowcount
-
-
-def clear(product: str | None = None) -> int:
-    with _connect() as (conn, ph):
+def list_entries(user_id: str, product: str | None = None) -> list[dict]:
+    """The account's suggestions, newest first."""
+    with connect() as (conn, ph):
+        sql = f"SELECT data FROM suggestion_history WHERE user_id = {ph}"
+        args: list = [user_id]
         if product:
-            conn.execute(f"DELETE FROM suggestion_result WHERE product = {ph}", (product,))
-            return conn.execute(f"DELETE FROM suggestion_history WHERE product = {ph}", (product,)).rowcount
-        conn.execute("DELETE FROM suggestion_result")
-        return conn.execute("DELETE FROM suggestion_history").rowcount
+            sql += f" AND product = {ph}"
+            args.append(product)
+        sql += f" ORDER BY created_at DESC LIMIT {MAX_ENTRIES}"
+        return [json.loads(r[0]) for r in conn.execute(sql, tuple(args)).fetchall()]
+
+
+_REQUIRED = ("id", "product", "created_at", "tickets")
+
+
+def add_entries(user_id: str, entries: list[dict]) -> int:
+    """Insert entries for the account; an id that already exists is left as it is (safe to re-upload)."""
+    rows = []
+    for e in entries:
+        missing = [k for k in _REQUIRED if not e.get(k)]
+        if missing:
+            raise ValueError(f"entry {e.get('id')!r} is missing {', '.join(missing)}")
+        body = {k: v for k, v in e.items() if k != "exported_at"}
+        rows.append((str(e["id"]), str(e["product"]), str(e["created_at"]), json.dumps(body), user_id))
+    if not rows:
+        return 0
+    with connect() as (conn, ph):
+        added = 0
+        for r in rows:
+            cur = conn.execute(
+                "INSERT INTO suggestion_history (id, product, created_at, data, user_id) "
+                f"VALUES ({_in(ph, 5)}) ON CONFLICT (id) DO NOTHING",
+                r,
+            )
+            added += max(cur.rowcount, 0)
+        return added
+
+
+def delete_entries(user_id: str, ids: list[str]) -> int:
+    """Delete the account's suggestions (and their stored wins)."""
+    if not ids:
+        return 0
+    with connect() as (conn, ph):
+        args = (user_id, *ids)
+        conn.execute(
+            f"DELETE FROM suggestion_result WHERE user_id = {ph} AND suggestion_id IN ({_in(ph, len(ids))})", args
+        )
+        return conn.execute(
+            f"DELETE FROM suggestion_history WHERE user_id = {ph} AND id IN ({_in(ph, len(ids))})", args
+        ).rowcount
+
+
+def clear(user_id: str, product: str | None = None) -> int:
+    """Delete all the account's suggestions and stored wins (of one product, when given)."""
+    with connect() as (conn, ph):
+        where, args = f"user_id = {ph}", [user_id]
+        if product:
+            where += f" AND product = {ph}"
+            args.append(product)
+        conn.execute(f"DELETE FROM suggestion_result WHERE {where}", tuple(args))
+        return conn.execute(f"DELETE FROM suggestion_history WHERE {where}", tuple(args)).rowcount
+
+
+def claim_unowned(user_id: str) -> int:
+    """Give the suggestions saved before accounts existed to this account (the first one registered)."""
+    with connect() as (conn, ph):
+        conn.execute(f"UPDATE suggestion_result SET user_id = {ph} WHERE user_id IS NULL", (user_id,))
+        return conn.execute(f"UPDATE suggestion_history SET user_id = {ph} WHERE user_id IS NULL", (user_id,)).rowcount
+
+
+# ---- winning suggestions (Power 6/55, Mega 6/45) ----
 
 
 def _next_draws(product: str, after_ids: list[int]) -> dict[int, dict | None]:
@@ -222,7 +258,7 @@ def _next_draws(product: str, after_ids: list[int]) -> dict[int, dict | None]:
 
 
 def _outcome(entry: dict, draw: dict) -> tuple:
-    """The suggestion_result row of one suggestion compared with the draw that followed it.
+    """The suggestion_result row of one suggestion compared with the draw that followed it (without user_id).
 
     `detail` keeps only the winning tickets (`ticket` is their 1-based number in the suggestion)."""
     main = [int(n) for n in draw["numbers"]]
@@ -266,32 +302,33 @@ def sync_results() -> int:
     """Store every Power 6/55 / Mega 6/45 suggestion that won, once its draw is known; returns rows added.
 
     Suggestions that did not win are not stored (they are checked again until they are deleted)."""
-    with _connect() as (conn, ph):
+    with connect() as (conn, ph):
         # rows stored by the first version (misses, or every ticket in `detail`): stored again below
         conn.execute("""DELETE FROM suggestion_result WHERE is_win = 0 OR detail NOT LIKE '%"ticket"%'""")
         pending = conn.execute(
-            "SELECT h.data FROM suggestion_history h LEFT JOIN suggestion_result r ON r.suggestion_id = h.id "
+            "SELECT h.data, h.user_id FROM suggestion_history h "
+            "LEFT JOIN suggestion_result r ON r.suggestion_id = h.id "
             f"WHERE r.suggestion_id IS NULL AND h.product IN ({_in(ph, len(RESULT_PRODUCTS))})",
             RESULT_PRODUCTS,
         ).fetchall()
-        by_product: dict[str, list[dict]] = {}
-        for (body,) in pending:
+        by_product: dict[str, list[tuple[dict, str | None]]] = {}
+        for body, user_id in pending:
             e = json.loads(body)
             if isinstance(e.get("after_id_num"), int):
-                by_product.setdefault(e["product"], []).append(e)
+                by_product.setdefault(e["product"], []).append((e, user_id))
         rows = []
         for product, entries in by_product.items():
-            draws = _next_draws(product, sorted({e["after_id_num"] for e in entries}))
-            for e in entries:
+            draws = _next_draws(product, sorted({e["after_id_num"] for e, _ in entries}))
+            for e, user_id in entries:
                 if draw := draws.get(e["after_id_num"]):
                     row = _outcome(e, draw)
                     if row[11]:  # is_win
-                        rows.append(row)
+                        rows.append((*row, user_id))
         for row in rows:  # psycopg connections have no executemany
             conn.execute(
                 "INSERT INTO suggestion_result (suggestion_id, product, method_label, suggested_at, draw_id, draw_date, "
-                "draw_numbers, bonus, tickets, best_hits, win_tickets, is_win, detail, checked_at) "
-                f"VALUES ({_in(ph, 14)}) ON CONFLICT (suggestion_id) DO NOTHING",
+                "draw_numbers, bonus, tickets, best_hits, win_tickets, is_win, detail, checked_at, user_id) "
+                f"VALUES ({_in(ph, 15)}) ON CONFLICT (suggestion_id) DO NOTHING",
                 row,
             )
         return len(rows)
@@ -308,30 +345,40 @@ def cutoff(now: datetime | None = None) -> str:
 
 def purge_old(now: datetime | None = None) -> int:
     """Delete suggestions older than KEEP_DAYS days; their wins stay in suggestion_result."""
-    with _connect() as (conn, ph):
+    with connect() as (conn, ph):
         return conn.execute(f"DELETE FROM suggestion_history WHERE created_at < {ph}", (cutoff(now),)).rowcount
 
 
-def list_results(product: str | None = None, wins_only: bool = False) -> list[dict]:
-    """Stored outcomes, latest draw first."""
-    cols = (
-        "suggestion_id, product, method_label, suggested_at, draw_id, draw_date, draw_numbers, bonus, "
-        "tickets, best_hits, win_tickets, is_win, detail, checked_at"
-    )
-    with _connect() as (conn, ph):
-        where, args = [], []
+_RESULT_COLS = [
+    "suggestion_id",
+    "product",
+    "method_label",
+    "suggested_at",
+    "draw_id",
+    "draw_date",
+    "draw_numbers",
+    "bonus",
+    "tickets",
+    "best_hits",
+    "win_tickets",
+    "is_win",
+    "detail",
+    "checked_at",
+]
+
+
+def list_results(user_id: str, product: str | None = None) -> list[dict]:
+    """The account's stored wins, latest draw first."""
+    with connect() as (conn, ph):
+        sql = f"SELECT {', '.join(_RESULT_COLS)} FROM suggestion_result WHERE user_id = {ph}"
+        args: list = [user_id]
         if product:
-            where.append(f"product = {ph}")
+            sql += f" AND product = {ph}"
             args.append(product)
-        if wins_only:
-            where.append("is_win = 1")
-        sql = f"SELECT {cols} FROM suggestion_result"
-        if where:
-            sql += " WHERE " + " AND ".join(where)
         sql += f" ORDER BY draw_date DESC, suggested_at DESC LIMIT {MAX_ENTRIES}"
         out = []
         for r in conn.execute(sql, tuple(args)).fetchall():
-            row = dict(zip([c.strip() for c in cols.split(",")], r))
+            row = dict(zip(_RESULT_COLS, r))
             row["detail"] = json.loads(row["detail"])
             row["is_win"] = bool(row["is_win"])
             out.append(row)
@@ -339,4 +386,4 @@ def list_results(product: str | None = None, wins_only: bool = False) -> list[di
 
 
 def info() -> dict:
-    return {"backend": backend(), "write_protected": bool(write_key())}
+    return {"backend": backend()}

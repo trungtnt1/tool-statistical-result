@@ -1,10 +1,20 @@
-async function request(method, path, params = {}) {
+import { authHeaders } from "./auth";
+
+async function request(method, path, params = {}, body = undefined) {
   const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== ""));
-  const res = await fetch(`/api${path}${qs.toString() ? `?${qs}` : ""}`, { method });
+  const headers = { ...authHeaders() };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(`/api${path}${qs.toString() ? `?${qs}` : ""}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
   if (!res.ok) {
     let detail = await res.text();
     try {
       detail = JSON.parse(detail).detail ?? detail;
+      // FastAPI validation errors: a list of {loc, msg}
+      if (Array.isArray(detail)) detail = detail.map((d) => d.msg).join("; ");
     } catch {
       /* not JSON */
     }
@@ -23,6 +33,9 @@ export const api = {
   backtest: (p, params) => get(`/products/${p}/backtest`, params),
   nextDraws: (p, after) => get(`/products/${p}/next-draws`, { after }),
   refresh: (p) => request("POST", `/products/${p}/refresh`),
+  pick: (p, tickets) => request("POST", `/products/${p}/pick`, {}, { tickets }),
+  addManualResult: (p, body) => request("POST", `/products/${p}/manual-results`, {}, body),
+  deleteManualResult: (p, drawId) => request("DELETE", `/products/${p}/manual-results/${encodeURIComponent(drawId)}`),
 };
 
 export const fmtInt = (n) => (n ?? 0).toLocaleString("vi-VN");

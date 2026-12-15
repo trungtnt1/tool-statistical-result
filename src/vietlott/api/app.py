@@ -1,4 +1,3 @@
-import hmac
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -11,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from vietlott.api import data, history, refresh, suggest
+from vietlott.api import accounts, data, history, manual, refresh, suggest
 from vietlott.config.products import data_dir
 
 repo_root = data_dir.parent
@@ -153,38 +152,79 @@ def post_refresh(product: str) -> dict:
         raise HTTPException(status_code=502, detail=f"Không lấy được kết quả từ Vietlott: {e}") from e
 
 
-# ---- suggestion history (database) ----
+# ---- accounts ----
 
 
-class HistoryIds(BaseModel):
-    ids: list[str] = Field(default_factory=list, max_length=MAX_HISTORY_BATCH)
+class Credentials(BaseModel):
+    username: str = Field(max_length=64)
+    password: str = Field(max_length=200)
 
 
 @contextmanager
-def _history_errors() -> Iterator[None]:
+def _db_errors() -> Iterator[None]:
     try:
         yield
     except history.Unavailable as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
+    except accounts.AuthError as e:
+        raise HTTPException(status_code=401, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # database down, wrong DATABASE_URL, ...
-        logger.exception("history database error")
-        raise HTTPException(status_code=502, detail=f"Lỗi database lịch sử gợi ý: {e}") from e
+        logger.exception("database error")
+        raise HTTPException(status_code=502, detail=f"Lỗi database: {e}") from e
 
 
-def _check_write(key: str | None) -> None:
-    expected = history.write_key()
-    if expected and not (key and hmac.compare_digest(key, expected)):
-        raise HTTPException(status_code=401, detail="Cần mã ghi lịch sử (HISTORY_WRITE_KEY) để thay đổi lịch sử.")
+_history_errors = _db_errors  # older name
 
 
-@app.get("/api/history")
-def get_history(product: str | None = None) -> dict:
-    """Saved suggestions of the last KEEP_DAYS days, newest first."""
-    with _history_errors():
-        _sync_results()
-        return {**history.info(), "entries": history.list_entries(product)}
+def _token(authorization: str | None) -> str | None:
+    scheme, _, token = (authorization or "").partition(" ")
+    return token.strip() if scheme.lower() == "bearer" and token.strip() else None
+
+
+def _user(authorization: str | None) -> dict:
+    """The logged-in account (header `Authorization: Bearer <token>`), or 401."""
+    with _db_errors():
+        user = accounts.user_for(_token(authorization))
+    if not user:
+        raise HTTPException(status_code=401, detail="Cần đăng nhập.")
+    return user
+
+
+@app.post("/api/auth/register")
+def post_register(body: Credentials) -> dict:
+    """Create an account; returns a session token for the `Authorization: Bearer` header."""
+    with _db_errors():
+        return accounts.register(body.username, body.password)
+
+
+@app.post("/api/auth/login")
+def post_login(body: Credentials) -> dict:
+    """Log in; returns a session token for the `Authorization: Bearer` header."""
+    with _db_errors():
+        return accounts.login(body.username, body.password)
+
+
+@app.post("/api/auth/logout")
+def post_logout(authorization: str | None = Header(None)) -> dict:
+    if token := _token(authorization):
+        with _db_errors():
+            accounts.logout(token)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def get_me(authorization: str | None = Header(None)) -> dict:
+    """The logged-in account."""
+    return {"user": _user(authorization)}
+
+
+# ---- the logged-in account's suggestion history ----
+
+
+class HistoryIds(BaseModel):
+    ids: list[str] = Field(default_factory=list, max_length=MAX_HISTORY_BATCH)
 
 
 def _sync_results() -> None:
@@ -200,46 +240,97 @@ def _sync_results() -> None:
         logger.exception("could not store suggestion results")
 
 
-@app.get("/api/history/results")
-def get_history_results(product: str | None = None, wins_only: bool = False) -> dict:
-    """Stored wins (Power 6/55 and Mega 6/45 only): draw, date, method and the tickets that matched >= 3 numbers."""
-    with _history_errors():
+@app.get("/api/history")
+def get_history(product: str | None = None, authorization: str | None = Header(None)) -> dict:
+    """The account's suggestions of the last KEEP_DAYS days, newest first."""
+    user = _user(authorization)
+    with _db_errors():
         _sync_results()
-        return {"win_hits": history.WIN_HITS, "results": history.list_results(product, wins_only)}
+        return {**history.info(), "user": user, "entries": history.list_entries(user["id"], product)}
+
+
+@app.get("/api/history/results")
+def get_history_results(product: str | None = None, authorization: str | None = Header(None)) -> dict:
+    """The account's stored wins (Power 6/55, Mega 6/45): draw, date, method and tickets matching >= 3 numbers."""
+    user = _user(authorization)
+    with _db_errors():
+        _sync_results()
+        return {"win_hits": history.WIN_HITS, "results": history.list_results(user["id"], product)}
 
 
 @app.post("/api/history")
-def post_history(entries: list[dict], x_history_key: str | None = Header(None)) -> dict:
-    """Save suggestions (an id that already exists is skipped, so re-uploading is safe)."""
-    _check_write(x_history_key)
+def post_history(entries: list[dict], authorization: str | None = Header(None)) -> dict:
+    """Save suggestions to the account (an id that already exists is skipped, so re-uploading is safe)."""
+    user = _user(authorization)
     if len(entries) > MAX_HISTORY_BATCH:
         raise HTTPException(status_code=400, detail=f"at most {MAX_HISTORY_BATCH} entries per request")
-    with _history_errors():
-        return {"added": history.add_entries(entries)}
-
-
-@app.post("/api/history/exported")
-def post_history_exported(body: HistoryIds, x_history_key: str | None = Header(None)) -> dict:
-    """Mark entries as exported to CSV: they leave the list but still count in the statistics."""
-    _check_write(x_history_key)
-    with _history_errors():
-        return {"updated": history.mark_exported(body.ids)}
+    with _db_errors():
+        return {"added": history.add_entries(user["id"], entries)}
 
 
 @app.post("/api/history/delete")
-def post_history_delete(body: HistoryIds, x_history_key: str | None = Header(None)) -> dict:
-    """Delete entries for good."""
-    _check_write(x_history_key)
-    with _history_errors():
-        return {"deleted": history.delete_entries(body.ids)}
+def post_history_delete(body: HistoryIds, authorization: str | None = Header(None)) -> dict:
+    """Delete some of the account's suggestions for good."""
+    user = _user(authorization)
+    with _db_errors():
+        return {"deleted": history.delete_entries(user["id"], body.ids)}
 
 
 @app.delete("/api/history")
-def delete_history(product: str | None = None, x_history_key: str | None = Header(None)) -> dict:
-    """Delete every entry (of one product, when given), exported ones included."""
-    _check_write(x_history_key)
-    with _history_errors():
-        return {"deleted": history.clear(product)}
+def delete_history(product: str | None = None, authorization: str | None = Header(None)) -> dict:
+    """Delete all the account's suggestions (of one product, when given)."""
+    user = _user(authorization)
+    with _db_errors():
+        return {"deleted": history.clear(user["id"], product)}
+
+
+# ---- results entered by hand, tickets picked by hand ----
+
+
+class ManualResult(BaseModel):
+    draw_id: str = Field(max_length=12)
+    date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    numbers: list[int] = Field(max_length=10)
+    extra: int | None = Field(None, description="Power 6/55: bonus number; Power 5/35: special number")
+
+
+@app.post("/api/products/{product}/manual-results")
+def post_manual_result(product: str, body: ManualResult, authorization: str | None = Header(None)) -> dict:
+    """Enter a draw result by hand (Power 6/55, Mega 6/45, Power 5/35) until the crawler has it."""
+    _meta(product)
+    user = _user(authorization)
+    with _db_errors():
+        return manual.add(user["id"], product, body.draw_id, body.date, body.numbers, body.extra)
+
+
+@app.delete("/api/products/{product}/manual-results/{draw_id}")
+def delete_manual_result(product: str, draw_id: str, authorization: str | None = Header(None)) -> dict:
+    """Delete a result entered by hand (by the account that entered it, or an admin)."""
+    _meta(product)
+    user = _user(authorization)
+    with _db_errors():
+        deleted = manual.delete(user, product, draw_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Không có kết quả nhập tay này, hoặc không phải bạn nhập.")
+    return {"deleted": deleted}
+
+
+class PickedTicket(BaseModel):
+    numbers: list[int] = Field(max_length=10)
+    special: int | None = None
+
+
+class Picks(BaseModel):
+    tickets: list[PickedTicket] = Field(max_length=20)
+
+
+@app.post("/api/products/{product}/pick")
+def post_pick(product: str, body: Picks) -> dict:
+    """Tickets chosen by hand, checked and returned in the same shape as /suggest (method "manual")."""
+    try:
+        return suggest.pick(_meta(product), [t.model_dump() for t in body.tickets])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 if web_dist.exists():

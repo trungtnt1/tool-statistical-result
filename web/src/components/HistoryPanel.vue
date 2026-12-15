@@ -15,10 +15,12 @@ import {
   stamp,
   storage,
   storageNote,
+  needsLogin,
   syncError,
 } from "../history";
 
 const props = defineProps({ product: String, products: Array, version: Number });
+const emit = defineEmits(["login"]);
 
 const scope = ref("current"); // current | all
 const draws = ref({}); // { product: { after_id_num: draw | null } }
@@ -56,6 +58,8 @@ async function loadDraws() {
   }
 }
 watch([entries, () => history.value.length, () => props.version], loadDraws, { immediate: true });
+// a result entered by hand or fetched: the server may now have new wins to store
+watch(() => props.version, loadHistory);
 
 const drawFor = (e) => draws.value[e.product]?.[String(e.after_id_num)] ?? null;
 const is3d = (p) => p === "3d" || p === "3d_pro";
@@ -119,8 +123,8 @@ function randomWinChance(p, size) {
   return prob;
 }
 
-const methodColors = { random: "#687082", hot: "#d4202a", cold: "#2563eb", balanced: "#15803d" };
-const methodOrder = ["random", "hot", "cold", "balanced"];
+const methodColors = { random: "#687082", hot: "#d4202a", cold: "#2563eb", balanced: "#15803d", manual: "#7c3aed" };
+const methodOrder = ["random", "hot", "cold", "balanced", "manual"];
 
 // compared suggestions, oldest first: every new comparison moves the running win rate
 const timeline = computed(() =>
@@ -326,10 +330,15 @@ function clearAll() {
     </h2>
     <p class="small muted">
       Mỗi lần quay gợi ý được lưu vào <b>{{ storageNote || "…" }}</b> và so sánh với kỳ quay ngay sau thời điểm gợi ý.
-      <template v-if="storage === 'server'">Lịch sử dùng chung cho mọi máy/trình duyệt mở web này.</template>
-      <template v-else-if="storage === 'local'">Máy chủ chưa có database nên lịch sử chỉ nằm trên trình duyệt này.</template>
+      <template v-if="storage === 'server'">Xem được trên mọi máy đăng nhập cùng tài khoản.</template>
+      <template v-else-if="storage === 'local' && !needsLogin">Máy chủ chưa có database nên lịch sử chỉ nằm trên trình duyệt này.</template>
       Gợi ý được giữ {{ KEEP_DAYS }} ngày gần nhất rồi tự xoá; vé gợi ý trúng (≥ {{ WIN_HITS }} số) của Power 6/55 và Mega 6/45
       được lưu lại vĩnh viễn trong database. "Xuất CSV" chỉ tải file về máy.
+    </p>
+    <p v-if="needsLogin" class="login-note">
+      🔒 Bạn chưa đăng nhập: lịch sử đang tạm giữ trên trình duyệt này.
+      <button class="tool" @click="emit('login')">Đăng nhập</button>
+      để lưu vào tài khoản (các lần gợi ý đang giữ sẽ được chuyển vào tài khoản).
     </p>
     <p v-if="syncError" class="error">{{ syncError }}</p>
     <p v-if="error" class="error">{{ error }}</p>
@@ -522,6 +531,7 @@ function clearAll() {
 .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; }
 h3 { font-size: 14px; margin: 16px 0 4px; }
 .chart-head { display: flex; align-items: center; gap: 8px; }
+.login-note { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 8px 12px; font-size: 13px; }
 .day { margin-top: 10px; }
 .day-head { display: flex; align-items: center; gap: 8px; width: 100%; font: inherit; font-size: 14px; text-align: left; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: #f7f8fa; cursor: pointer; }
 .day-head .tag { margin-right: 0; }

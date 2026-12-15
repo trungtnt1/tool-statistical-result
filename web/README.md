@@ -28,48 +28,75 @@ Interactive docs: http://localhost:8000/api/docs
 
 `{p}`: `power_655`, `power_645`, `power_535`, `keno`, `bingo18`, `3d`, `3d_pro`.
 
-## Suggestion history database
+## Database: accounts, suggestion history, results entered by hand
 
-The suggestion history (and the per-method win statistics) is stored by the API in a database, so it is
-shared by every browser and by the local and Vercel web:
+The API keeps accounts, each account's suggestion history and results entered by hand in a database:
 
 | Where | Database |
 |---|---|
 | `DATABASE_URL` or `POSTGRES_URL` set (environment or the repo's `.env`) | Postgres |
 | local server without it | SQLite file `.data/history.sqlite3` |
-| Vercel without it | none: the web keeps the history in the browser, as before |
+| Vercel without it | none: the web keeps the history in the browser |
 
 Set up on Vercel: project → **Storage** → **Create Database** → **Neon (Postgres)** → connect it to the project
 (this adds `DATABASE_URL`), then redeploy. To make the local server use the same database, put that
-`DATABASE_URL=...` line in `.env` at the repo root (git-ignored). The table is created on first use.
+`DATABASE_URL=...` line in `.env` at the repo root (git-ignored). Tables are created (and older ones upgraded)
+on first use.
 
-Optional `HISTORY_WRITE_KEY` (Vercel env / `.env`): adding or deleting history then needs this key; the web asks
-for it once and keeps it in the browser. Reading stays open.
+### Accounts
 
-On first load the web moves the history kept in the browser (older versions) into the database.
-"Xuất CSV" only downloads a file; nothing is removed from the history.
-"Xoá" deletes for good.
+Register / log in from the top right of the web. Passwords are stored as scrypt hashes; the browser keeps only
+the session token (30 days), never the username or password. Logged out, suggestions stay in the browser and
+move into the account at the next login.
+
+Admin accounts are listed in `ADMIN_USERNAMES` (env / `.env`, comma separated, default `trungtnt`). When an admin
+account registers it gets every suggestion saved before accounts existed; an admin can also delete any result
+entered by hand. No password is kept in the code: the admin registers on the web like anyone else.
 
 | Endpoint | Content |
 |---|---|
-| `GET /api/history?product` | entries of the last 7 days, newest first |
+| `POST /api/auth/register`, `POST /api/auth/login` | `{"username", "password"}` → `{"token", "user"}` |
+| `GET /api/auth/me`, `POST /api/auth/logout` | with `Authorization: Bearer <token>` |
+
+### Suggestion history (per account, `Authorization` required)
+
+"Xuất CSV" only downloads a file; "Xoá" deletes for good.
+
+| Endpoint | Content |
+|---|---|
+| `GET /api/history?product` | the account's entries of the last 7 days, newest first |
 | `POST /api/history` | save entries (JSON list; existing ids are skipped) |
-| `POST /api/history/exported` | `{"ids": [...]}`: mark as exported |
 | `POST /api/history/delete` | `{"ids": [...]}`: delete |
 | `DELETE /api/history?product` | delete all (of one product) |
-| `GET /api/history/results?product` | stored wins (Power 6/55, Mega 6/45) |
+| `GET /api/history/results?product` | the account's stored wins (Power 6/55, Mega 6/45) |
 
 Suggestions are kept 7 days (Vietnam dates, today included: on 11/12 the 04/12 ones are deleted), checked
 whenever the history is opened. Before that, every Power 6/55 / Mega 6/45 suggestion that **won** (a ticket
-matching >= 3 numbers) is stored for good in the table `suggestion_result`: `draw_id`, `draw_date`,
-`draw_numbers`, `bonus` (6/55), `method_label`, `suggested_at`, `tickets`, `best_hits`, `win_tickets` and
-`detail` (JSON: the winning tickets with their matched numbers). Suggestions that did not win are not stored.
-Deleting a suggestion by hand also deletes its stored win.
+matching >= 3 numbers) is stored for good in the table `suggestion_result` (with its `user_id`): `draw_id`,
+`draw_date`, `draw_numbers`, `bonus` (6/55), `method_label`, `suggested_at`, `tickets`, `best_hits`,
+`win_tickets` and `detail` (JSON: the winning tickets with their matched numbers). Suggestions that did not win
+are not stored. Deleting a suggestion by hand also deletes its stored win.
 
 ```sql
-SELECT draw_date, draw_id, product, method_label, draw_numbers, best_hits, win_tickets, tickets
-FROM suggestion_result ORDER BY draw_date DESC;
+SELECT u.username, r.draw_date, r.draw_id, r.product, r.method_label, r.draw_numbers, r.best_hits
+FROM suggestion_result r LEFT JOIN app_user u ON u.id = r.user_id ORDER BY r.draw_date DESC;
 ```
+
+### Results entered by hand, tickets picked by hand
+
+"✍ Nhập kết quả" (Power 6/55, Mega 6/45, Power 5/35; logged in) stores a draw in the table `manual_result`.
+It is merged into that product's data right away (results, statistics, suggestions, comparing saved
+suggestions; shown with a "nhập tay" tag) until the crawler has the same draw, whose official result then wins.
+Entering the same draw again corrects it.
+
+"Tự chọn" in the suggestion panel lets you pick the numbers of each ticket yourself; they are saved to the
+history (method `manual`) and compared like any suggestion.
+
+| Endpoint | Content |
+|---|---|
+| `POST /api/products/{p}/manual-results` | `{"draw_id", "date", "numbers", "extra"}` (`extra`: 6/55 bonus, 5/35 special) |
+| `DELETE /api/products/{p}/manual-results/{draw_id}` | by the account that entered it, or an admin |
+| `POST /api/products/{p}/pick` | `{"tickets": [{"numbers": [...], "special": n}]}` → same shape as `/suggest` |
 
 ## Daily crawl
 

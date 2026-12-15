@@ -10,7 +10,9 @@ const methods = [
   { key: "hot", label: "Tỷ lệ ra cao", hint: "Ưu tiên các số về nhiều nhất trong khoảng kỳ đã chọn." },
   { key: "cold", label: "Lâu chưa về", hint: "Ưu tiên các số đã lâu chưa xuất hiện." },
   { key: "balanced", label: "Cân bằng", hint: "Trộn tỷ lệ ra cao, lâu chưa về và ngẫu nhiên; cân đối chẵn/lẻ, nhỏ/lớn." },
+  { key: "manual", label: "Tự chọn", hint: "Tự chọn số bằng tay: bấm vào các số để chọn, rồi lưu để so với kỳ sau." },
 ];
+const autoMethods = methods.filter((m) => m.key !== "manual");
 const method = ref("random");
 const tickets = ref(5);
 const size = ref(10);
@@ -26,7 +28,8 @@ const windowOptions = computed(() =>
     ? [{ v: 100, l: "100 kỳ" }, { v: 1000, l: "1.000 kỳ" }, { v: 5000, l: "5.000 kỳ" }, { v: 20000, l: "Tất cả" }]
     : [{ v: 30, l: "30 kỳ" }, { v: 100, l: "100 kỳ" }, { v: 300, l: "300 kỳ" }, { v: 20000, l: "Tất cả" }],
 );
-const usesWindow = computed(() => method.value !== "random");
+const isManual = computed(() => method.value === "manual");
+const usesWindow = computed(() => method.value !== "random" && !isManual.value);
 const ticketSize = computed(() => (isKeno.value ? size.value : is3d.value ? 1 : props.product === "power_535" ? 5 : 6));
 
 const result = ref(null);
@@ -112,12 +115,84 @@ async function generate() {
   }
 }
 
+// ---- tickets picked by hand ----
+const MAX_PICK_TICKETS = 10;
+const picks = ref([{ numbers: [], special: null, text: "" }]);
+const current = ref(0);
+const pickBusy = ref(false);
+const universe = computed(() =>
+  is3d.value ? [] : Array.from({ length: props.meta.max_value - props.meta.min_value + 1 }, (_, i) => props.meta.min_value + i),
+);
+const cur = computed(() => picks.value[current.value]);
+const complete = (t) =>
+  (is3d.value ? /^\d{1,3}$/.test(t.text.trim()) : t.numbers.length === ticketSize.value) && (!hasSpecial.value || t.special !== null);
+const allComplete = computed(() => picks.value.length > 0 && picks.value.every(complete));
+
+function resetPicks() {
+  picks.value = [{ numbers: [], special: null, text: "" }];
+  current.value = 0;
+}
+function toggle(n) {
+  const t = cur.value;
+  const i = t.numbers.indexOf(n);
+  if (i >= 0) t.numbers.splice(i, 1);
+  else if (t.numbers.length < ticketSize.value) t.numbers.push(n);
+  t.numbers.sort((a, b) => a - b);
+}
+function addTicket() {
+  if (picks.value.length >= MAX_PICK_TICKETS) return;
+  picks.value.push({ numbers: [], special: null, text: "" });
+  current.value = picks.value.length - 1;
+}
+function removeTicket(i) {
+  picks.value.splice(i, 1);
+  if (!picks.value.length) resetPicks();
+  current.value = Math.min(current.value, picks.value.length - 1);
+}
+/** Fill the rest of the current ticket at random (the numbers already picked stay). */
+function quickFill() {
+  const t = cur.value;
+  if (is3d.value) {
+    t.text = String(Math.floor(Math.random() * 1000)).padStart(3, "0");
+    return;
+  }
+  const pool = universe.value.filter((n) => !t.numbers.includes(n));
+  while (t.numbers.length < ticketSize.value && pool.length) t.numbers.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+  t.numbers.sort((a, b) => a - b);
+  if (hasSpecial.value && t.special === null) t.special = 1 + Math.floor(Math.random() * 12);
+}
+
+async function savePicks() {
+  if (!allComplete.value || pickBusy.value) return;
+  pickBusy.value = true;
+  error.value = "";
+  savedNote.value = "";
+  try {
+    const res = await api.pick(
+      props.product,
+      picks.value.map((t) => ({ numbers: is3d.value ? [Number(t.text.trim())] : t.numbers, special: hasSpecial.value ? t.special : null })),
+    );
+    result.value = res;
+    display.value = res.tickets.map((t) => ({
+      balls: t.numbers.map((x) => ({ v: x.n, rolling: false, hot: x.hot, cold: x.cold })),
+      special: t.special !== undefined ? { v: t.special, rolling: false } : null,
+    }));
+    saveSuggestion(res, props.meta.label);
+    savedNote.value = `Đã lưu ${res.tickets.length} vé tự chọn vào lịch sử, sẽ so sánh với kỳ sau ${res.after_id}.`;
+    resetPicks();
+  } catch (e) {
+    error.value = String(e).replace(/^Error: /, "");
+  } finally {
+    pickBusy.value = false;
+  }
+}
+
 async function runBacktest() {
   btLoading.value = true;
   try {
     const draws = isKeno.value ? 300 : 200;
     backtests.value = await Promise.all(
-      methods.map((m) => api.backtest(props.product, { method: m.key, draws, ...commonParams() })),
+      autoMethods.map((m) => api.backtest(props.product, { method: m.key, draws, ...commonParams() })),
     );
   } catch (e) {
     error.value = String(e);
@@ -152,11 +227,18 @@ watch(
     backtests.value = [];
     include.value = "";
     exclude.value = "";
+    resetPicks();
     windowDraws.value = isKeno.value ? 1000 : 100;
     runBacktest();
   },
   { immediate: true },
 );
+watch(size, resetPicks);
+watch(method, () => {
+  display.value = [];
+  result.value = null;
+  savedNote.value = "";
+});
 watch([size, windowDraws], () => {
   display.value = [];
   result.value = null;
@@ -196,14 +278,69 @@ const maxHits = computed(() => Math.max(1, ...backtests.value.flatMap((b) => b.h
           <option v-for="n in 10" :key="n" :value="n">{{ n }}</option>
         </select>
       </label>
-      <label>Số vé
+      <label v-if="!isManual">Số vé
         <select v-model.number="tickets">
           <option v-for="n in [1, 3, 5, 10]" :key="n" :value="n">{{ n }}</option>
         </select>
       </label>
-      <button class="link" @click="showAdvanced = !showAdvanced">{{ showAdvanced ? "Ẩn tuỳ chọn" : "Tuỳ chọn thêm" }}</button>
+      <button v-if="!isManual" class="link" @click="showAdvanced = !showAdvanced">{{ showAdvanced ? "Ẩn tuỳ chọn" : "Tuỳ chọn thêm" }}</button>
     </div>
-    <div v-if="showAdvanced" class="filters advanced">
+
+    <div v-if="isManual" class="picker">
+      <div class="pick-tickets">
+        <div
+          v-for="(t, i) in picks"
+          :key="i"
+          class="pick-ticket"
+          :class="{ on: i === current, done: complete(t) }"
+          @click="current = i"
+        >
+          <span class="muted small">Vé {{ i + 1 }}</span>
+          <template v-if="is3d">
+            <input v-model="t.text" class="num3" inputmode="numeric" maxlength="3" placeholder="vd 123" @focus="current = i" />
+          </template>
+          <template v-else>
+            <span v-for="n in t.numbers" :key="n" class="ball mini">{{ n }}</span>
+            <span v-for="k in ticketSize - t.numbers.length" :key="`e${k}`" class="ball mini empty">·</span>
+            <span v-if="hasSpecial" class="ball mini bonus">{{ t.special ?? "?" }}</span>
+          </template>
+          <button class="x" title="Bỏ vé này" @click.stop="removeTicket(i)">✕</button>
+        </div>
+        <button class="small-btn" :disabled="picks.length >= MAX_PICK_TICKETS" @click="addTicket">+ Thêm vé</button>
+      </div>
+
+      <template v-if="!is3d">
+        <p class="small muted pick-hint">
+          Đang chọn <b>vé {{ current + 1 }}</b>: {{ cur.numbers.length }}/{{ ticketSize }} số<template v-if="hasSpecial">
+            và 1 số đặc biệt</template>. Bấm lại vào số để bỏ chọn.
+        </p>
+        <div class="num-grid" :class="{ keno: isKeno }">
+          <button
+            v-for="n in universe"
+            :key="n"
+            class="num"
+            :class="{ on: cur.numbers.includes(n) }"
+            :disabled="!cur.numbers.includes(n) && cur.numbers.length >= ticketSize"
+            @click="toggle(n)"
+          >{{ n }}</button>
+        </div>
+        <div v-if="hasSpecial" class="special-row">
+          <span class="small muted">Số đặc biệt:</span>
+          <button v-for="n in 12" :key="n" class="num" :class="{ on: cur.special === n, bonus: cur.special === n }" @click="cur.special = cur.special === n ? null : n">{{ n }}</button>
+        </div>
+      </template>
+      <p v-else class="small muted pick-hint">Nhập một số 3 chữ số (000–999) cho mỗi vé.</p>
+
+      <div class="spin-row">
+        <button class="spin-btn" :disabled="!allComplete || pickBusy" @click="savePicks">
+          {{ pickBusy ? "Đang lưu…" : `✔ Lưu ${picks.length} vé tự chọn` }}
+        </button>
+        <button @click="quickFill">🎲 Chọn nhanh vé {{ current + 1 }}</button>
+        <button @click="resetPicks">Làm lại</button>
+        <span v-if="!allComplete" class="small muted">Chọn đủ số cho mọi vé để lưu.</span>
+      </div>
+    </div>
+    <div v-if="showAdvanced && !isManual" class="filters advanced">
       <label>Luôn có các số
         <input v-model="include" :placeholder="is3d ? 'vd: 123' : 'vd: 7, 15'" />
       </label>
@@ -213,7 +350,7 @@ const maxHits = computed(() => Math.max(1, ...backtests.value.flatMap((b) => b.h
       <span class="muted small">Nhập các số cách nhau bởi dấu phẩy, trong khoảng {{ meta.min_value }}–{{ meta.max_value }}.</span>
     </div>
 
-    <div class="spin-row">
+    <div v-if="!isManual" class="spin-row">
       <button class="spin-btn" :disabled="loading" @click="generate">
         <span class="dice" :class="{ rolling: loading }">🎲</span>
         {{ loading ? "Đang quay…" : "Quay gợi ý" }}
@@ -221,6 +358,7 @@ const maxHits = computed(() => Math.max(1, ...backtests.value.flatMap((b) => b.h
       <button v-if="result && !loading" @click="exportCurrent">⬇ Xuất CSV</button>
       <span v-if="savedNote && !loading" class="small muted">{{ savedNote }}</span>
     </div>
+    <p v-if="isManual && savedNote" class="small ok-note">{{ savedNote }}</p>
 
     <p v-if="error" class="error">{{ error }}</p>
 
@@ -246,7 +384,7 @@ const maxHits = computed(() => Math.max(1, ...backtests.value.flatMap((b) => b.h
         </tr>
       </tbody>
     </table>
-    <p v-if="result && !loading" class="small muted">
+    <p v-if="result && !loading && !isManual" class="small muted">
       Dựa trên {{ fmtInt(result.based_on_draws) }} kỳ<template v-if="method !== 'random'">; thống kê trên
       {{ result.window >= 20000 ? "toàn bộ" : fmtInt(result.window) }} kỳ gần nhất</template>.
       <span class="ball hot mini">n</span> tỷ lệ ra cao ·
@@ -337,5 +475,24 @@ button.link { border: none; background: none; color: var(--blue); cursor: pointe
 .ball.mini { width: 18px; height: 18px; font-size: 10px; vertical-align: middle; animation: none; }
 .dist { display: flex; align-items: flex-end; gap: 3px; height: 40px; }
 .dist-col { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; width: 18px; font-size: 10px; color: var(--muted); }
+.picker { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
+.pick-tickets { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pick-ticket { display: inline-flex; align-items: center; gap: 4px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; background: #fff; }
+.pick-ticket.on { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(225, 29, 46, 0.15); }
+.pick-ticket.done:not(.on) { border-color: #86efac; }
+.pick-ticket .x { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 12px; }
+.ball.mini.empty { background: #f1f2f5; color: #c2c7d0; }
+.num3 { width: 70px; font: inherit; font-size: 14px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; }
+.small-btn { font: inherit; font-size: 13px; padding: 4px 10px; border: 1px dashed var(--border); background: none; border-radius: 6px; cursor: pointer; }
+.small-btn:disabled { opacity: 0.4; cursor: default; }
+.pick-hint { margin: 10px 0 6px; }
+.num-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(38px, 1fr)); gap: 5px; }
+.num { font: inherit; font-size: 14px; font-weight: 600; height: 36px; border-radius: 999px; border: 1px solid var(--border); background: #fff; cursor: pointer; font-variant-numeric: tabular-nums; }
+.num.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.num.bonus { background: #facc15; border-color: #eab308; color: #713f12; }
+.num:disabled { opacity: 0.35; cursor: default; }
+.special-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-top: 10px; }
+.special-row .num { width: 38px; }
+.ok-note { color: #15803d; }
 .dist-bar { width: 100%; background: var(--accent); border-radius: 2px 2px 0 0; min-height: 1px; }
 </style>

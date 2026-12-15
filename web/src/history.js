@@ -1,12 +1,14 @@
-// Suggestion history: stored in the server's database (shared by every browser and by the local + Vercel
-// web), or in this browser's localStorage when the server has no database.
+// Suggestion history: stored in the server's database under the logged-in account (shared by every device
+// logged in to it). Logged out, or when the server has no database, it stays in this browser's localStorage
+// and moves into the account at the next login.
 // Exporting to CSV only downloads a file: nothing is removed from the history.
 // Suggestions are kept KEEP_DAYS days (Vietnam dates, today included); winning Power 6/55 / Mega 6/45
 // suggestions stay for good in the server's suggestion_result table (`savedWins`).
 import { ref, watch } from "vue";
+import { authHeaders, loadUser, onAuthChange, user } from "./auth";
 
 const KEY = "vietlott.suggestions.v1";
-const KEY_WRITE = "vietlott.history.key";
+localStorage.removeItem("vietlott.history.key"); // write key of an older version, no longer used
 const MAX_LOCAL = 300;
 export const KEEP_DAYS = 7;
 
@@ -33,6 +35,7 @@ export const history = ref([]); // every entry, newest first
 export const storage = ref("loading"); // loading | server | local
 export const storageNote = ref("");
 export const syncError = ref("");
+export const needsLogin = ref(false); // the server has a database: log in to keep the history there
 export const savedWins = ref([]); // winning 6/55 / 6/45 suggestions stored in the database
 
 watch(
@@ -43,18 +46,9 @@ watch(
   { deep: true },
 );
 
-async function call(method, path, body, retry = true) {
-  const headers = { "Content-Type": "application/json" };
-  const key = localStorage.getItem(KEY_WRITE);
-  if (key) headers["X-History-Key"] = key;
+async function call(method, path, body) {
+  const headers = { "Content-Type": "application/json", ...authHeaders() };
   const res = await fetch(`/api/history${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-  if (res.status === 401 && retry) {
-    const typed = prompt("Nhập mã ghi lịch sử (HISTORY_WRITE_KEY) để lưu thay đổi:");
-    if (typed) {
-      localStorage.setItem(KEY_WRITE, typed.trim());
-      return call(method, path, body, false);
-    }
-  }
   if (!res.ok) {
     let detail = await res.text();
     try {
@@ -81,12 +75,26 @@ async function write(method, path, body) {
   }
 }
 
-/** Load the history; on first use moves the entries kept in this browser into the database. */
+function useLocal(note, login) {
+  storage.value = "local";
+  storageNote.value = note;
+  needsLogin.value = login;
+  history.value = recent(readLocal());
+  savedWins.value = [];
+}
+
+/** Load the account's history; after a login, moves the entries kept in this browser into the account. */
 export async function loadHistory() {
+  syncError.value = "";
+  if (!user.value) {
+    useLocal("trình duyệt này", true);
+    return;
+  }
   try {
     const res = await call("GET", "");
     storage.value = "server";
-    storageNote.value = res.backend === "postgres" ? "database Postgres" : "database SQLite trên máy chủ";
+    needsLogin.value = false;
+    storageNote.value = `tài khoản ${res.user.username} (${res.backend === "postgres" ? "database Postgres" : "database SQLite"})`;
     const local = readLocal();
     if (local.length) {
       await call("POST", "", local);
@@ -101,14 +109,17 @@ export async function loadHistory() {
       /* the list still works without the stored wins */
     }
   } catch (e) {
+    if (e.status === 401) {
+      useLocal("trình duyệt này", true); // the session expired
+      return;
+    }
     if (e.status !== 503) syncError.value = `Không đọc được database: ${e.message}`;
     if (storage.value === "server") return; // keep what is on screen
-    storage.value = "local";
-    storageNote.value = "trình duyệt này";
-    history.value = recent(readLocal());
+    useLocal("trình duyệt này", false);
   }
 }
-loadHistory();
+onAuthChange(() => loadHistory());
+loadUser().then(loadHistory);
 
 export function saveSuggestion(res, productLabel) {
   const entry = {

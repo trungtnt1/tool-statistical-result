@@ -7,10 +7,12 @@ import FrequencyPanel from "./components/FrequencyPanel.vue";
 import GapsPanel from "./components/GapsPanel.vue";
 import SuggestPanel from "./components/SuggestPanel.vue";
 import HistoryPanel from "./components/HistoryPanel.vue";
+import AuthBox from "./components/AuthBox.vue";
 
 const status = ref(null);
 const error = ref("");
 const dataVersion = ref(0);
+const authBox = ref(null);
 const selected = ref(new URLSearchParams(location.search).get("p") || "power_655");
 
 async function loadStatus() {
@@ -46,6 +48,7 @@ async function onRefreshed() {
       </button>
     </nav>
     <a href="/api/docs" target="_blank" class="small">API docs</a>
+    <AuthBox ref="authBox" />
   </header>
   <main>
     <p v-if="error" class="card error">{{ error }}</p>
@@ -58,12 +61,13 @@ async function onRefreshed() {
         :updated-at="product.file_updated_at"
         :version="dataVersion"
         @refreshed="onRefreshed"
+        @login="authBox?.show()"
       />
       <FrequencyPanel :key="`f-${dataVersion}`" :product="selected" />
       <GapsPanel :key="`g-${dataVersion}`" :product="selected" />
       <template v-if="selected !== 'bingo18'">
         <SuggestPanel :product="selected" :meta="product" />
-        <HistoryPanel :product="selected" :products="status.products" :version="dataVersion" />
+        <HistoryPanel :product="selected" :products="status.products" :version="dataVersion" @login="authBox?.show()" />
       </template>
     </template>
   </main>

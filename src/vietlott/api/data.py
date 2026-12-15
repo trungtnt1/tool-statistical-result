@@ -64,24 +64,55 @@ def data_path(meta: ProductMeta) -> Path:
     return data_dir / meta.file
 
 
-_cache: dict[str, tuple[float, pl.DataFrame]] = {}
+_cache: dict[str, tuple[tuple, pl.DataFrame]] = {}
+_file_cache: dict[str, tuple[float, pl.DataFrame]] = {}
 _lock = Lock()
 
 
-def load(meta: ProductMeta) -> pl.DataFrame:
-    """Load a product's draws sorted newest first, with a flat `numbers` list column; reloads when the file changes."""
+def load_file(meta: ProductMeta) -> pl.DataFrame:
+    """The product's data file as read (no results entered by hand); cached until the file changes."""
     path = data_path(meta)
     mtime = path.stat().st_mtime
     with _lock:
-        cached = _cache.get(meta.key)
+        cached = _file_cache.get(meta.key)
         if cached and cached[0] == mtime:
             return cached[1]
+    df = pl.read_ndjson(path, infer_schema_length=None)
+    with _lock:
+        _file_cache[meta.key] = (mtime, df)
+    return df
+
+
+def load(meta: ProductMeta) -> pl.DataFrame:
+    """Load a product's draws sorted newest first, with a flat `numbers` list column.
+
+    Results entered by hand (vietlott.api.manual) are added for draws the data file does not have yet;
+    they carry `manual = true`."""
+    from vietlott.api import manual
+
+    path = data_path(meta)
+    mtime = path.stat().st_mtime
+    extra = manual.rows(meta.key)
+    sig = (mtime, tuple((r["id"], r["date"], tuple(r["result"])) for r in extra))
+    with _lock:
+        cached = _cache.get(meta.key)
+        if cached and cached[0] == sig:
+            return cached[1]
+
+    df = load_file(meta).with_columns(pl.lit(False).alias("manual"))
+    if extra:
+        known = set(df["id"].cast(pl.String).to_list())
+        new = [r for r in extra if r["id"] not in known]
+        if new:
+            added = pl.DataFrame(
+                [{**r, "manual": True} for r in new],
+                schema={"date": pl.String, "id": pl.String, "result": pl.List(pl.Int64), "manual": pl.Boolean},
+            )
+            df = pl.concat([df, added], how="diagonal_relaxed")
 
     if meta.kind == "numbers":
-        df = pl.read_ndjson(path, infer_schema_length=None)
         df = df.with_columns(pl.col("result").list.head(meta.main_size).alias("numbers"))
     else:
-        df = pl.read_ndjson(path, infer_schema_length=None)
         prize_cols = df.schema["result"].fields
         df = df.with_columns(
             pl.concat_list([pl.col("result").struct.field(f.name) for f in prize_cols])
@@ -96,7 +127,7 @@ def load(meta: ProductMeta) -> pl.DataFrame:
     df = _with_draw_time(meta, df)
 
     with _lock:
-        _cache[meta.key] = (mtime, df)
+        _cache[meta.key] = (sig, df)
     return df
 
 

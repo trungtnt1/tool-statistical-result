@@ -229,6 +229,60 @@ def suggest(
     }
 
 
+MANUAL = ("manual", "Tự chọn")
+
+
+def pick(meta: ProductMeta, tickets: list[dict]) -> dict:
+    """Tickets chosen by hand, checked against the product's rules, in the same shape as `suggest`.
+
+    `tickets`: [{"numbers": [...], "special": n | None}]; they are compared with the draw after the latest one."""
+    if not supported(meta):
+        raise ValueError(f"Chưa hỗ trợ tự chọn số cho {meta.label}.")
+    rule = RULES[meta.key]
+    if not 1 <= len(tickets) <= 20:
+        raise ValueError("Cần từ 1 đến 20 vé.")
+    history = _history(meta)
+    stats = Stats(meta, rule.window)
+    for numbers, _ in history:
+        stats.add(numbers)
+    hot, cold = stats.tags()
+    out = []
+    size = None
+    for i, t in enumerate(tickets, start=1):
+        nums = sorted({int(n) for n in t.get("numbers") or []})
+        if len(nums) != len(t.get("numbers") or []):
+            raise ValueError(f"Vé {i}: có số bị trùng.")
+        if not rule.min_size <= len(nums) <= rule.max_size:
+            want = rule.size if rule.min_size == rule.max_size else f"{rule.min_size}–{rule.max_size}"
+            raise ValueError(f"Vé {i}: cần {want} số.")
+        if any(not meta.min_value <= n <= meta.max_value for n in nums):
+            raise ValueError(f"Vé {i}: các số phải trong khoảng {meta.min_value}–{meta.max_value}.")
+        item = {"numbers": [{"n": n, "hot": n in hot, "cold": n in cold} for n in nums]}
+        if rule.special:
+            special = t.get("special")
+            if special is None or not rule.special[0] <= int(special) <= rule.special[1]:
+                raise ValueError(f"Vé {i}: cần chọn số đặc biệt {rule.special[0]}–{rule.special[1]}.")
+            item["special"] = int(special)
+        size = len(nums) if size is None else size
+        out.append(item)
+    latest = load(meta).row(0, named=True)
+    return {
+        "product": meta.key,
+        "method": MANUAL[0],
+        "method_label": MANUAL[1],
+        "size": size,
+        "window": None,
+        "include": [],
+        "exclude": [],
+        "based_on_draws": len(history),
+        "after_id": latest["id"],
+        "after_id_num": latest["id_num"],
+        "after_date": str(latest["date"]),
+        "special_range": rule.special,
+        "tickets": out,
+    }
+
+
 def backtest(
     meta: ProductMeta, method: str, draws: int, size: int | None, window: int | None = None, seed: int = 7
 ) -> dict:
