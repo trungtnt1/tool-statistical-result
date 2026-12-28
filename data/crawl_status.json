@@ -1,37 +1,43 @@
 ﻿{
-    "started_at":  "2026-12-25T13:00:02.0795730+07:00",
-    "finished_at":  "2026-12-25T13:00:34.8444752+07:00",
+    "started_at":  "2026-12-28T09:00:21.1161858+07:00",
+    "finished_at":  "2026-12-28T09:04:37.8929738+07:00",
     "failed":  [
-
+                   "power_655",
+                   "power_645",
+                   "power_535",
+                   "keno",
+                   "3d",
+                   "3d_pro",
+                   "bingo18"
                ],
     "products":  {
                      "power_655":  {
-                                       "ok":  true,
-                                       "seconds":  5
+                                       "ok":  false,
+                                       "seconds":  43.6
                                    },
                      "power_645":  {
-                                       "ok":  true,
-                                       "seconds":  3.7
+                                       "ok":  false,
+                                       "seconds":  44.7
                                    },
                      "power_535":  {
-                                       "ok":  true,
-                                       "seconds":  5.2
+                                       "ok":  false,
+                                       "seconds":  54.4
                                    },
                      "keno":  {
-                                  "ok":  true,
-                                  "seconds":  7.2
+                                  "ok":  false,
+                                  "seconds":  35.9
                               },
                      "3d":  {
-                                "ok":  true,
-                                "seconds":  2.5
+                                "ok":  false,
+                                "seconds":  33
                             },
                      "3d_pro":  {
-                                    "ok":  true,
-                                    "seconds":  2.9
+                                    "ok":  false,
+                                    "seconds":  22.1
                                 },
                      "bingo18":  {
-                                     "ok":  true,
-                                     "seconds":  5.1
+                                     "ok":  false,
+                                     "seconds":  22.3
                                  }
                  }
 }
